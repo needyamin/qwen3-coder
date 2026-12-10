@@ -70,6 +70,7 @@ MAX_QUEUE=1             # a second request queues rather than fighting for cores
 QUEUE_TIMEOUT=120
 
 MODEL_SUBDIR=""
+INSTALL_DOCKER=0
 DO_CHECK=0
 DO_REBUILD=0
 DO_UPDATE=0
@@ -103,6 +104,7 @@ Performance
 
 Lifecycle
   --check            print a machine report and exit
+  --install-docker   install Docker Engine + compose plugin via apt (root)
   --rebuild          force a Docker image rebuild
   --update           git pull the engine sources, then rebuild
   --down             stop and remove the container, keep model and image
@@ -130,6 +132,7 @@ while [[ $# -gt 0 ]]; do
     --rebuild)        DO_REBUILD=1; shift ;;
     --update)         DO_UPDATE=1; DO_REBUILD=1; shift ;;
     --skip-download)  DO_DOWNLOAD=0; shift ;;
+    --install-docker) INSTALL_DOCKER=1; shift ;;
     --down)           DO_DOWN=1; shift ;;
     -h|--help)        usage; exit 0 ;;
     *)                die "unknown option: $1 (try --help)" ;;
@@ -147,9 +150,75 @@ ENV_FILE="$SCRIPT_DIR/.env"
 
 # ------------------------------------------------------------ docker discovery
 DC=""
+
+# Installs Docker from Docker's own apt repository - not get.docker.com, which
+# is a convenience script Docker explicitly does not recommend for servers.
+# Distro-agnostic across Ubuntu and Debian; both are supported by that repo.
+install_docker() {
+  log "Installing Docker Engine"
+  [[ "$(id -u)" -eq 0 ]] || die "--install-docker must run as root (sudo ./install.sh --install-docker)"
+  command -v apt-get >/dev/null 2>&1 \
+    || die "this host has no apt. Install Docker manually: https://docs.docker.com/engine/install/"
+
+  local id codename arch
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  id="${ID:-ubuntu}"
+  codename="${VERSION_CODENAME:-}"
+  arch="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+  [[ -n "$codename" ]] || die "cannot read VERSION_CODENAME from /etc/os-release"
+
+  case "$id" in
+    ubuntu|debian) : ;;
+    *) die "unsupported distro '${id}'. Install Docker manually, then re-run without --install-docker." ;;
+  esac
+
+  info "repo: download.docker.com/linux/${id} ${codename} ${arch}"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq ca-certificates curl gnupg >/dev/null
+
+  install -m 0755 -d /etc/apt/keyrings
+  if [[ ! -s /etc/apt/keyrings/docker.asc ]]; then
+    curl -fsSL "https://download.docker.com/linux/${id}/gpg" -o /etc/apt/keyrings/docker.asc
+    chmod a+r /etc/apt/keyrings/docker.asc
+  fi
+
+  printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/%s %s stable\n' \
+    "$arch" "$id" "$codename" > /etc/apt/sources.list.d/docker.list
+
+  apt-get update -qq
+  apt-get install -y -qq \
+    docker-ce docker-ce-cli containerd.io \
+    docker-buildx-plugin docker-compose-plugin >/dev/null
+
+  # Inside an unprivileged LXC, systemctl can be unavailable; fall back.
+  systemctl enable --now docker >/dev/null 2>&1 \
+    || service docker start >/dev/null 2>&1 \
+    || warn "could not start the Docker service automatically - start it manually"
+
+  ok "docker installed: $(docker --version 2>/dev/null)"
+}
+
 detect_docker() {
-  command -v docker >/dev/null 2>&1 || die "docker is not installed. https://docs.docker.com/engine/install/"
-  docker info >/dev/null 2>&1 || die "cannot talk to the Docker daemon. Is it running? Are you in the 'docker' group?"
+  if ! command -v docker >/dev/null 2>&1; then
+    if [[ "$INSTALL_DOCKER" -eq 1 ]]; then
+      install_docker
+    else
+      die "docker is not installed. Re-run with --install-docker, or install it yourself: https://docs.docker.com/engine/install/"
+    fi
+  fi
+
+  # Daemon not up yet is a different failure from "not installed", and the
+  # fix is different too - say which one it is.
+  if ! docker info >/dev/null 2>&1; then
+    if [[ "$INSTALL_DOCKER" -eq 1 ]]; then
+      systemctl start docker >/dev/null 2>&1 || service docker start >/dev/null 2>&1 || true
+      sleep 2
+    fi
+    docker info >/dev/null 2>&1 \
+      || die "docker is installed but the daemon is unreachable. Try: systemctl start docker  (or check 'docker info' for the real error)"
+  fi
 
   if docker compose version >/dev/null 2>&1; then
     DC="docker compose"
@@ -619,7 +688,7 @@ do_down() {
 
 # ------------------------------------------------------------------------ main
 main() {
-  log "colibri + Qwen3-Coder-30B Q3 :: installer ${SCRIPT_VERSION}"
+  log "colibri + ${CATALOG_ID} :: installer ${SCRIPT_VERSION}"
 
   if [[ "$DO_DOWN" -eq 1 ]]; then do_down; fi
 
