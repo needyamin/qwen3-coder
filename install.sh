@@ -270,6 +270,26 @@ port_in_use() {
   fi
 }
 
+# Is this port published by OUR container? Re-running the installer on an
+# already-deployed stack always hit "port already in use", because the previous
+# container is still holding it - which is not a conflict at all, it is the
+# thing we are about to recreate.
+port_held_by_us() {
+  local p="$1"
+  docker port colibri-qwen3-coder 2>/dev/null | grep -qE "[:.]${p}\$"
+}
+
+require_port() {
+  local p="$1"
+  if ! port_in_use "$p"; then
+    ok "port ${p} free"
+  elif port_held_by_us "$p"; then
+    info "port ${p} is held by the existing container - it will be recreated"
+  else
+    die "port ${p} is in use by another process. Stop it, or choose another with --api-port / --ui-port"
+  fi
+}
+
 cpu_has() { grep -qw -- "$1" /proc/cpuinfo; }
 
 # Convert an MSYS/Cygwin path (/c/Users/x) into the form the Docker daemon
@@ -332,12 +352,10 @@ preflight() {
   detect_docker
   machine_report
 
-  if port_in_use "$API_PORT"; then die "port ${API_PORT} is already in use"; fi
-  ok "port ${API_PORT} free"
+  require_port "$API_PORT"
   # Checked unconditionally: compose always publishes the UI port, so a
   # collision fails `up` even in --serve-only mode.
-  if port_in_use "$UI_PORT"; then die "port ${UI_PORT} is already in use"; fi
-  ok "port ${UI_PORT} free"
+  require_port "$UI_PORT"
 
   if [[ -z "$THREADS" ]]; then
     THREADS=$(physical_cores)
