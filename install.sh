@@ -17,15 +17,17 @@
 #
 set -Eeuo pipefail
 
-readonly SCRIPT_VERSION="1.3.0"
-# Default model chosen to fit a 14 GB disk budget:
-#   model 7.9 GB + image 0.89 + CT OS ~2 + build cache ~1.5 = ~12.3 GB
-# Leaves ~1.7 GB headroom. qwen3-coder-q3 (13.8 GB) does NOT fit 14 GB - use
-# --catalog qwen3-coder-q3 on a host with ~20 GB free instead.
-readonly DEFAULT_CATALOG_ID="bonsai-27b"        # colibri catalog id
-readonly DEFAULT_MODEL_LABEL="ternary-bonsai-2.5-27b"
-readonly DEFAULT_MIN_DISK_GB=16
-readonly MIN_RAM_GB=12
+readonly SCRIPT_VERSION="1.4.0"
+# Default model: Ternary-Bonsai-2-9B Q2_0.
+#   model 2.56 GB + image 0.89 + CT OS ~2 + build cache ~1.5 = ~7 GB, so 8 GB
+#   of free disk is enough and 14 GB leaves real room.
+#   Upstream: 4 GB RAM minimum, 6 GB comfortable; 21.6-23.3 tok/s on a CPU.
+# bonsai-27b (7.9 GB, 10/12 GB RAM, ~7 tok/s) still works via --catalog; it is
+# no longer the default because the 9B fits this box with room to spare.
+readonly DEFAULT_CATALOG_ID="bonsai-9b"         # colibri catalog id
+readonly DEFAULT_MODEL_LABEL="ternary-bonsai-2-9b"
+readonly DEFAULT_MIN_DISK_GB=8
+readonly MIN_RAM_GB=8
 readonly REPO_URL="https://github.com/JustVugg/colibri.git"
 readonly IMAGE="colibri-qwen3-coder:local"
 
@@ -82,17 +84,23 @@ DO_REBUILD=0
 DO_UPDATE=0
 DO_DOWNLOAD=1
 DO_DOWN=0
+DO_KEEP_MODELS=0        # 0 = delete snapshots that are not the one being installed
 
 usage() {
   cat <<'EOF'
 Usage: ./install.sh [options]
 
 Model
-  --catalog ID       colibri catalog id to download (default: bonsai-27b)
+  --catalog ID       colibri catalog id to download (default: bonsai-9b)
   --label NAME       model id reported by the API
   --models-dir DIR   where the model is stored (default: ./models)
-  --min-disk N       required free GB on the model's filesystem (default: 16)
+  --min-disk N       required free GB on the model's filesystem (default: 8)
   --skip-download    assume the model is already in --models-dir
+  --keep-models      do NOT delete snapshots of other models in --models-dir.
+                     By default every model there that is not the one being
+                     installed is removed, with its size printed first - on a
+                     14 GB disk the old snapshot has to go for the new one to
+                     fit. --check never deletes anything.
 
 Network
   --api-port N       host port for the OpenAI API (default: 8000)
@@ -146,6 +154,7 @@ while [[ $# -gt 0 ]]; do
     --rebuild)        DO_REBUILD=1; shift ;;
     --update)         DO_UPDATE=1; DO_REBUILD=1; shift ;;
     --skip-download)  DO_DOWNLOAD=0; shift ;;
+    --keep-models)    DO_KEEP_MODELS=1; shift ;;
     --install-docker) INSTALL_DOCKER=1; shift ;;
     --no-install-docker) INSTALL_DOCKER=0; shift ;;
     --down)           DO_DOWN=1; shift ;;
@@ -387,8 +396,22 @@ machine_report() {
 
   [[ "$ram"  -ge "$MIN_RAM_GB"  ]] && ok "RAM ${ram} GB >= ${MIN_RAM_GB} GB" \
                                    || warn "RAM ${ram} GB is below the ${MIN_RAM_GB} GB recommendation"
-  [[ "$disk" -ge "$MIN_DISK_GB" ]] && ok "Disk ${disk} GB >= ${MIN_DISK_GB} GB" \
-                                   || die  "Need ${MIN_DISK_GB} GB free at ${disk_target}, found ${disk}. Free space, use --models-dir on a bigger filesystem, or pick a smaller --catalog."
+
+  # Count what the prune will free before judging the disk. A box holding an
+  # 8 GB model that is about to be replaced has ample room for a 2.6 GB one;
+  # measuring free space alone would reject that install, and it is exactly the
+  # situation this script creates when you switch models.
+  local reclaim effective
+  reclaim=$(reclaimable_mb)
+  effective="$disk"
+  if [[ "${reclaim:-0}" -gt 0 ]]; then
+    effective=$((disk + reclaim / 1024))
+    info "Reclaimable: ~$((reclaim / 1024)) GB (the previous model is removed before the download)"
+  fi
+
+  [[ "$effective" -ge "$MIN_DISK_GB" ]] \
+    && ok "Disk ${effective} GB usable >= ${MIN_DISK_GB} GB" \
+    || die "Need ${MIN_DISK_GB} GB free at ${disk_target}, found ${disk} (plus ${reclaim:-0} MB reclaimable from other models). Free space, use --models-dir on a bigger filesystem, or pick a smaller --catalog."
 }
 
 preflight() {
@@ -467,21 +490,200 @@ build_image() {
 # A colibri snapshot dir holds config.json or a .colibri marker. Presence alone
 # is not enough: an interrupted download leaves the marker with no shards, and
 # treating that as "already present" produces a container that fails at load.
-# So the directory must also measure a plausible size for a 13.8 GB model.
 readonly MIN_MODEL_MB=1000
 
+# Size each catalog entry actually occupies, from c/setup_catalog.py's disk_gb
+# (GB, i.e. 10^9 bytes). Used only to answer "did the download finish?", which
+# the marker files cannot: an interrupted GGUF leaves its marker and a partial
+# file, and 1.5 GB of a 2.56 GB model would otherwise look installed.
+#
+# 85% of the expected size is the threshold - generous enough for filesystem
+# overhead and du's MiB rounding, strict enough to reject a half download.
+# Unknown ids fall back to MIN_MODEL_MB, i.e. the old behaviour.
+required_model_mb() {
+  local gb=""
+  case "$CATALOG_ID" in
+    bonsai-9b)      gb=2.56 ;;
+    bonsai-27b)     gb=7.91 ;;
+    bonsai-4b)      gb=1.21 ;;
+    inkling2-mini)  gb=18.3 ;;
+    qwen38-27b-iq2) gb=9    ;;
+    qwen3-coder-q3) gb=13.8 ;;
+  esac
+  if [[ -n "$gb" ]]; then
+    awk -v g="$gb" 'BEGIN { printf "%d", g * 850 }'
+  else
+    printf '%s' "$MIN_MODEL_MB"
+  fi
+}
+
+# `coli setup` puts the snapshot at <--dir>/<catalog-id>, so the name is not a
+# mystery. Check that exact directory first: scanning is only a fallback, and it
+# used to be the primary - which meant that with two models on disk it could
+# hand the container the OLD one (whichever `ls` returned first) and then serve
+# a model the user thought they had replaced.
 detect_model_subdir() {
-  local d mb
+  local d mb need
+  need=$(required_model_mb)
+  local want="$MODELS_DIR/$CATALOG_ID"
+  if [[ -d "$want" ]]; then
+    if [[ -f "$want/config.json" || -d "$want/.colibri" || -f "$want/model_index.json" || -f "$want/gguf.json" ]]; then
+      mb=$(du -sm -- "$want" 2>/dev/null | awk '{print $1}')
+      if [[ -n "${mb:-}" && "$mb" -ge "$need" ]]; then
+        printf '%s\n' "$CATALOG_ID"
+        return 0
+      fi
+      warn "ignoring incomplete snapshot ${CATALOG_ID} (${mb:-?} MB < ${need} MB expected)"
+    fi
+  fi
+
   for d in "$MODELS_DIR"/*/; do
     [[ -d "$d" ]] || continue
-    [[ -f "$d/config.json" || -d "$d/.colibri" || -f "$d/model_index.json" ]] || continue
+    [[ -f "$d/config.json" || -d "$d/.colibri" || -f "$d/model_index.json" || -f "$d/gguf.json" ]] || continue
     mb=$(du -sm -- "$d" 2>/dev/null | awk '{print $1}')
-    if [[ -n "${mb:-}" && "$mb" -ge "$MIN_MODEL_MB" ]]; then
+    if [[ -n "${mb:-}" && "$mb" -ge "$need" ]]; then
       basename -- "$d"; return 0
     fi
-    warn "ignoring incomplete snapshot $(basename -- "$d") (${mb:-?} MB < ${MIN_MODEL_MB} MB)"
+    warn "ignoring incomplete snapshot $(basename -- "$d") (${mb:-?} MB < ${need} MB expected)"
   done
   return 1
+}
+
+# Is this directory one that prune_old_models() may delete?
+#
+# One predicate, used by both the pruner and the disk estimate, so "what the
+# check counts as reclaimable" and "what the pruner actually removes" cannot
+# drift apart - a mismatch there is a check that passes and a download that then
+# fails for space.
+prunable_snapshot() {
+  local d="$1" root_real="$2" real
+  real="$(realpath -m -- "$d")"
+  case "$real" in
+    "$root_real"*) : ;;
+    *) return 1 ;;                       # resolves outside MODELS_DIR
+  esac
+  [[ "$real" == "$root_real$CATALOG_ID" ]] && return 1
+  [[ -n "${MODEL_SUBDIR:-}" && "$real" == "$root_real$MODEL_SUBDIR" ]] && return 1
+  [[ -f "$d/config.json" || -d "$d/.colibri" || -f "$d/model_index.json" || -f "$d/gguf.json" ]] || return 1
+  return 0
+}
+
+# Space the prune will free, in MB.
+#
+# The disk check has to count it: a box holding an 8 GB model that is about to
+# be replaced has plenty of room for a 2.6 GB one, and measuring free space
+# alone would reject that install.
+reclaimable_mb() {
+  if [[ "$DO_KEEP_MODELS" -eq 1 || "$DO_DOWNLOAD" -eq 0 ]]; then
+    printf '0'; return 0
+  fi
+  local root_real d mb total=0
+  root_real="$(realpath -m -- "$MODELS_DIR")/"
+  for d in "$MODELS_DIR"/*/; do
+    [[ -d "$d" ]] || continue
+    prunable_snapshot "${d%/}" "$root_real" || continue
+    mb=$(du -sm -- "${d%/}" 2>/dev/null | awk '{print $1}')
+    total=$((total + ${mb:-0}))
+  done
+  printf '%s' "$total"
+}
+
+# Delete snapshots of models that are not the one being installed.
+#
+# This exists because the box has ~17 GB: the new model does not fit beside the
+# old one, and a leftover snapshot is also a way for the wrong model to be
+# served (see detect_model_subdir). It deletes gigabytes, so it is deliberately
+# narrow - see prunable_snapshot() for exactly what qualifies:
+#
+#   - only DIRECT children of MODELS_DIR, never a recursive sweep
+#   - only directories carrying a colibri marker (config.json, .colibri,
+#     model_index.json, gguf.json) - an unrelated folder in there is left alone
+#   - realpath must stay inside MODELS_DIR, so a symlink cannot reach out of it
+#   - the target directory and $MODEL_SUBDIR are never touched
+#   - every path and its size are printed before anything is removed
+#   - --keep-models skips all of it; --check never gets here
+prune_old_models() {
+  if [[ "$DO_KEEP_MODELS" -eq 1 ]]; then
+    info "keeping other model snapshots (--keep-models)"
+    return 0
+  fi
+  # --skip-download means "this directory is already exactly what I want". The
+  # snapshot in it may not be named after --catalog (a hand-imported GGUF, for
+  # one), and deleting on a name mismatch would destroy the very model the user
+  # just told us to use.
+  if [[ "$DO_DOWNLOAD" -eq 0 ]]; then
+    info "keeping models (--skip-download: not pruning a directory you manage)"
+    return 0
+  fi
+
+  log "Removing snapshots that are not ${CATALOG_ID}"
+  local root_real d real mb total=0 n=0
+  root_real="$(realpath -m -- "$MODELS_DIR")/"
+
+  # The engine keeps the shards open while it runs; deleting underneath a live
+  # process works on Linux but leaves the container serving a file that no
+  # longer has a name. Stop it first - it is about to be recreated anyway.
+  if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'colibri-qwen3-coder'; then
+    info "stopping the running container (it has the old shards open)"
+    docker stop colibri-qwen3-coder >/dev/null 2>&1 || true
+  fi
+
+  for d in "$MODELS_DIR"/*/; do
+    [[ -d "$d" ]] || continue
+    real="$(realpath -m -- "${d%/}")"
+    if ! prunable_snapshot "${d%/}" "$root_real"; then
+      # Distinguish "not ours" from "reached outside", because the second one is
+      # worth telling the user about.
+      case "$real" in
+        "$root_real"*) : ;;
+        *) [[ -f "$d/config.json" ]] && warn "skipping ${real}: resolves outside ${MODELS_DIR}" ;;
+      esac
+      continue
+    fi
+
+    mb=$(du -sm -- "${d%/}" 2>/dev/null | awk '{print $1}')
+    mb="${mb:-0}"
+    info "deleting $(basename -- "${d%/}")  (${mb} MB)"
+    if rm -rf -- "$real"; then
+      total=$((total + mb)); n=$((n + 1))
+    else
+      warn "could not delete ${real} - remove it by hand: sudo rm -rf ${real}"
+    fi
+  done
+
+  if [[ "$n" -eq 0 ]]; then
+    ok "nothing to remove"
+  else
+    ok "removed ${n} snapshot(s), ~${total} MB freed"
+  fi
+}
+
+# Clear the engine's state directory when the model changes.
+#
+# state/ holds setup.json (which model was chosen), install-state.json (resume
+# markers) and the tuner profile. Carried across a switch, setup.json alone
+# makes `coli setup` believe the job is already done, and a tuner profile
+# measured on a 27B is simply wrong for a 9B. The directory itself is kept -
+# it is a bind mount that must stay owned by the container's uid 1000.
+reset_state() {
+  [[ -d "$STATE_DIR" ]] || return 0
+
+  local prev="" n
+  if [[ -f "$ENV_FILE" ]]; then
+    prev=$(sed -n "s/^MODEL_SUBDIR='\{0,1\}\([^']*\)'\{0,1\}$/\1/p" "$ENV_FILE" | head -n1)
+  fi
+  if [[ -n "$prev" && "$prev" == "$CATALOG_ID" ]]; then
+    info "state kept: ${CATALOG_ID} was already the configured model"
+    return 0
+  fi
+
+  n=$(find "$STATE_DIR" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
+  [[ "$n" -eq 0 ]] && return 0
+
+  log "Resetting engine state for the new model"
+  info "${STATE_DIR} holds ${n} entry/entries from ${prev:-an earlier install}"
+  find "$STATE_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
+  ok "setup.json, install-state.json and the old tuner profile are gone"
 }
 
 download_model() {
@@ -983,6 +1185,12 @@ main() {
 
   fetch_sources
   build_image
+  # Before the download, not after: detect_model_subdir() looks for
+  # <models-dir>/<catalog-id>, and leaving the old snapshot in place only
+  # invites it to be picked up as "already downloaded". The new model is 2.6 GB
+  # and preflight has already confirmed 8 GB free, so removing first is safe.
+  prune_old_models
+  reset_state
   download_model
   resolve_auth
   resolve_ui_auth

@@ -1,41 +1,80 @@
-# Ternary-Bonsai-2.5-27B on CPU — Docker, LAN API, chat UI
+# Ternary-Bonsai-2-9B on CPU — Docker, LAN API, chat UI
 
-Deploys [colibri](https://github.com/JustVugg/colibri) with the `bonsai-27b`
+Deploys [colibri](https://github.com/JustVugg/colibri) with the `bonsai-9b`
 catalog model on a CPU-only Ubuntu server, behind an OpenAI-compatible API that
-any machine on your network (and any browser origin) can call.
+any machine on your network (and any browser origin) can call, and a chat UI
+behind a login.
 
 ```
 ./install.sh
 ```
 
 That is the whole install. It checks the machine, clones the engine, builds the
-image, downloads ~8 GB, writes `.env`, starts the container, waits for the model
-to load, and runs a smoke test. It prints the generated API key at the end.
+image, removes any other model snapshot, downloads ~2.6 GB, writes `.env`,
+starts the containers, waits for the model to load, and runs a smoke test. It
+prints the generated API key and UI password at the end.
 
 ## Why this model and not Qwen3-Coder
 
 `qwen3-coder-q3` is **13.8 GB** and needs ~17 GB of disk once the image and OS
 are counted. On a 14 GB budget it cannot be installed — the download dies around
-86%. `bonsai-27b` is 7.9 GB and lands at ~12.3 GB total, leaving real headroom.
+86%. `bonsai-9b` is **2.6 GB** and lands at ~7 GB total, so the box keeps half
+its disk and the model answers at ~22 tok/s instead of ~7.
 
 | Model | Disk | RAM (min/run) | Fits 14 GB? | Notes |
 |---|---|---|---|---|
-| `bonsai-9b` | 2.6 GB | 4 / 6 GB | Comfortably | Fastest, weakest |
-| **`bonsai-27b`** | **7.9 GB** | **10 / 12 GB** | **Yes, ~1.7 GB spare** | **Default** |
+| `bonsai-4b` | 1.2 GB | 3 / 4 GB | Comfortably | Smallest, fastest |
+| **`bonsai-9b`** | **2.6 GB** | **4 / 6 GB** | **Comfortably, ~7 GB total** | **Default** |
+| `bonsai-27b` | 7.9 GB | 10 / 12 GB | Yes, ~1.7 GB spare | Better answers, ~7 tok/s |
 | `inkling2-mini-iq2` | 9 GB | 4 / 12 GB | Tight (~0.6 GB) | MoE, vision, tools |
 | `qwen38-27b-iq2` | 9 GB | 10 / 12 GB | Tight | Dense, thinking |
 | `qwen3-coder-q3` | 13.8 GB | 7 / 15 GB | **No** | Needs ~20 GB free |
 
-Switch with one flag:
+Switch with one flag — the previous snapshot is deleted on the way in, so the
+two never have to fit side by side:
 
 ```bash
+./install.sh --catalog bonsai-27b --label ternary-bonsai-2.5-27b
 ./install.sh --catalog inkling2-mini-iq2 --label inkling-2-mini
-./install.sh --catalog bonsai-9b --label ternary-bonsai-2-9b
 ```
 
 > The repository name still says `qwen3-coder` from the original target. The
 > bundle is model-agnostic — `--catalog` and `--label` are the only things that
 > change.
+
+## Switching models
+
+`./install.sh --catalog <id>` does the whole swap. What it removes, in order,
+before the download:
+
+1. **The running container**, because the engine holds the old shards open.
+2. **Every other snapshot in `models/`** — with each path and size printed
+   first. Only directories that carry a colibri marker (`config.json`,
+   `.colibri`, `model_index.json`, `gguf.json`) are touched, only direct children
+   of `models/` are considered, and a path that resolves outside `models/`
+   (a symlink) is skipped with a warning. The snapshot being installed is never
+   deleted.
+3. **The contents of `state/`** — `setup.json` says which model was chosen,
+   `install-state.json` holds resume markers, and the tuner profile was measured
+   on the old model. Left in place, the first one alone makes `coli setup` think
+   the job is done. The directory itself stays, because the container's uid 1000
+   must keep owning it.
+
+Then it downloads, and `.env` is rewritten with the new `MODEL_SUBDIR` and
+`MODEL_ID`, which is what makes compose recreate the container.
+
+Two ways to opt out:
+
+```bash
+./install.sh --keep-models    # delete nothing, keep every snapshot
+./install.sh --skip-download  # models/ is yours; prune is skipped entirely
+```
+
+`--check` never deletes anything — it prints the machine report and exits before
+this step. The size guard also got stricter: a snapshot now has to be at least
+85% of the catalog's documented size, so a download that stopped halfway is
+re-downloaded instead of served.
+
 
 ## Files
 
@@ -48,6 +87,7 @@ Switch with one flag:
 | `scripts/patch-ui-key.py` | Runs in the image build: makes the UI's `/v1` proxy authenticate a browser that is not on this box (see trap 7). Fails the build loudly if upstream refactors the anchor. |
 | `caddy/Caddyfile.in` | Template for the login proxy in front of the chat UI. Rendered by `install.sh`, validated before it is used. |
 | `caddy/test-render.sh` | Harness for the renderer: generated login, reuse from `.env`, hostile passwords, `--no-ui-auth`, `serve-only`. Deploys nothing. |
+| `scripts/test-prune.sh` | Harness for the model swap: builds a throwaway `models/` and asserts the old snapshot goes, the target stays, an unmarked folder survives, and a symlink cannot reach outside. |
 | `.env.example` | Every knob, annotated. `install.sh` generates the real `.env`. |
 
 ## What a fresh box needs
@@ -148,7 +188,9 @@ removed the login.
 ./install.sh --cors-origin https://app.example.com
 ./install.sh --threads 4 --ram 12
 ./install.sh --models-dir /srv/models
+./install.sh --catalog bonsai-27b --label ternary-bonsai-2.5-27b
 ./install.sh --catalog qwen3-coder-q3 --label my-coder
+./install.sh --keep-models            # keep other snapshots on disk
 ./install.sh --api-port 8080 --ui-port 8791
 ./install.sh --skip-download          # model already on disk
 ./install.sh --update                 # git pull the engine, then rebuild
@@ -170,7 +212,7 @@ export COLI_KEY=<printed by install.sh>
 curl http://<server-ip>:8000/v1/chat/completions \
   -H "Authorization: Bearer $COLI_KEY" \
   -H 'Content-Type: application/json' \
-  -d '{"model":"ternary-bonsai-2.5-27b","messages":[{"role":"user","content":"hi"}]}'
+  -d '{"model":"ternary-bonsai-2-9b","messages":[{"role":"user","content":"hi"}]}'
 ```
 
 The chat UI asks for the login above in a browser dialog. From a script, the
@@ -178,23 +220,27 @@ same thing is `curl -u admin:<password> http://<server-ip>:8790/`.
 
 ## Performance on a 16 GB / 6th-gen i7
 
-Honest numbers for `bonsai-27b`:
+Honest numbers for the default, `bonsai-9b`:
 
-- The model wants **12 GB resident**; you have ~12 GB usable under Ubuntu. It
-  fits, barely, and does not need to stream from disk.
-- Expect **3–4 tok/s**. This is a *dense* 27B in ternary form — every parameter
-  is read for every token, so it is bandwidth-bound and slow on 4 cores.
+- The model wants **6 GB resident** and the box has ~12 GB usable, so it never
+  streams from disk and the page cache has room to breathe.
+- Upstream measures **21.6–23.3 tok/s on a CPU** for this one. That is fast
+  enough that the reply appears as it is written, not in one lump.
+- It is a 9B in ternary weights, so it is **noticeably weaker than the 27B** on
+  anything that needs reasoning. If answer quality matters more than speed:
+  `--catalog bonsai-27b --label ternary-bonsai-2.5-27b` gives ~3–4 tok/s on the
+  same 4 cores — every parameter is read for every token, so it is
+  bandwidth-bound and slow, but it is a much better model.
 - `THREADS` must be **physical** cores (4 on an i7-6700), not `nproc`.
   Oversubscribing hyperthreads makes decode *slower*. The installer derives
   physical cores by de-duplicating `lscpu`'s per-thread rows.
-- If you would rather have speed than size, `--catalog bonsai-9b` gives ~10–12
-  tok/s at 2.6 GB. It is a much weaker model, but it feels responsive.
 - `MAX_QUEUE=1` is deliberate. With 4 cores, two concurrent generations are
   slower than two sequential ones.
 
-Disk budget for the default: **7.9 GB model + 0.89 image + ~2 CT OS + ~1.5 build
-cache ≈ 12.3 GB.** The installer requires 16 GB free by default; override with
-`--min-disk N` if you have measured your own headroom.
+Disk budget for the default: **2.6 GB model + 0.89 image + ~2 CT OS + ~1.5
+build cache ≈ 7 GB.** The installer requires 8 GB free by default; override with
+`--min-disk N` if you have measured your own headroom. Switching models does not
+need both to fit — the old snapshot is removed first.
 
 ## Login for the chat UI
 
@@ -300,6 +346,9 @@ The container runs as uid 1000 with `cap_drop: ALL`, `no-new-privileges` and
 | `SIGILL` / illegal instruction | CPU lacks AVX2 | `./install.sh --arch x86-64 --rebuild` |
 | Container restarting in a loop | model unreadable by uid 1000 | `sudo chown -R 1000:1000 models state` |
 | `MODEL_SUBDIR missing` | `.env` absent or model incomplete | run `./install.sh` |
+| **old model still served after a switch** | container not recreated, or the snapshot was never replaced | `./install.sh` recreates on a `.env` change; check `grep MODEL_SUBDIR .env` and `ls models/` |
+| **`models/` still holds the old snapshot** | `--keep-models` or `--skip-download` was used | run `./install.sh` with neither |
+| Download restarts from zero every run | the snapshot is under 85% of the catalog size, so it counts as interrupted | let it finish, or `--skip-download` once you have verified it by hand |
 | API up, UI dead | `web` mode needs 8790 | check `--ui-port`, or use `--serve-only` |
 | **UI unreachable, nothing on 8790** | the login proxy did not start | `docker compose --profile ui ps`; the engine no longer publishes 8790 itself |
 | **UI answers with no login prompt** | `--no-ui-auth`, or the proxy is bypassed | `grep -c basic_auth caddy/Caddyfile` should be 1; then `./install.sh` |
