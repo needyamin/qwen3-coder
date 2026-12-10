@@ -17,7 +17,7 @@
 #
 set -Eeuo pipefail
 
-readonly SCRIPT_VERSION="1.4.1"
+readonly SCRIPT_VERSION="1.4.2"
 # Default model: Ternary-Bonsai-2-9B Q2_0.
 #   model 2.56 GB + image 0.89 + CT OS ~2 + build cache ~1.5 = ~7 GB, so 8 GB
 #   of free disk is enough and 14 GB leaves real room.

@@ -88,6 +88,7 @@ re-downloaded instead of served.
 | `caddy/Caddyfile.in` | Template for the login proxy in front of the chat UI. Rendered by `install.sh`, validated before it is used. |
 | `caddy/test-render.sh` | Harness for the renderer: generated login, reuse from `.env`, hostile passwords, `--no-ui-auth`, `serve-only`. Deploys nothing. |
 | `scripts/test-prune.sh` | Harness for the model swap: builds a throwaway `models/` and asserts the old snapshot goes, the target stays, an unmarked folder survives, and a symlink cannot reach outside. |
+| `scripts/test-ui-key-patch.sh` | Harness for the `/v1` proxy patch: a stand-in gateway that requires a bearer token, then five credential cases — `Basic` replaced, no credential, correct `Bearer`, wrong `Bearer`, `x-api-key`. |
 | `.env.example` | Every knob, annotated. `install.sh` generates the real `.env`. |
 
 ## What a fresh box needs
@@ -164,6 +165,16 @@ token, which traverses the port mapping and therefore reproduces the failure.
 The honest consequence: whoever can open the UI can use the model, so 8790 is a
 full-access surface. Publish it through Cloudflare Access, or keep it on the LAN
 and expose only 8000 with the key.
+
+**7b. `Basic` is not a gateway credential.** Once the login proxy sits in front,
+*every* request carries `Authorization: Basic …`, and the gateway compares the
+Authorization header to `Bearer <key>` — so forwarding it verbatim is a 401 on
+every API call from the page, which the UI reports as "engine not reachable"
+(`Il motore non risponde`) while `/health` still answers, because `/health` is
+served before the gateway's auth check. The patch therefore replaces a `Basic`
+header instead of deferring to it; only a real `Bearer`/`x-api-key` is treated
+as the caller's own. `scripts/test-ui-key-patch.sh` covers exactly this case —
+run it after touching the patch.
 
 **8. The UI port must not be published by the engine container.** Once the UI
 proxies `/v1` with the key injected, the page is a full-access client — so a
@@ -366,6 +377,7 @@ The container runs as uid 1000 with `cap_drop: ALL`, `no-new-privileges` and
 | Login works, then chat requests 401 | the UI's Settings key field is set, and its `Bearer` replaces the browser's `Basic` | clear that field; the proxy injects the key server-side |
 | `caddy: config is not valid` on install | the Caddyfile did not render | the installer prints Caddy's own error; check `caddy/Caddyfile.in` was not edited |
 | **UI loads but lists no model** | the UI proxy reaches the gateway without a credential, gets `401`, and marks itself offline | fixed in the image by `scripts/patch-ui-key.py`; if you are on an older image: `./install.sh --rebuild` |
+| **`Il motore non risponde` / "engine not reachable" behind the login** | the `Basic` header from the login proxy was forwarded to the gateway, which only accepts `Bearer <key>` | fixed in 1.4.2 (`Basic` is now replaced); `git pull && ./install.sh` |
 | Completion returns empty `content` | reasoning model spent the token budget on `reasoning_content` | raise `max_tokens`, or disable thinking |
 | UI works locally, breaks via tunnel | UI served over HTTPS but pointed at `http://127.0.0.1:8000` | leave the UI's base URL at same-origin; tunnel port **8790** only |
 | Tunnel loads the page, everything else 403 | Cloudflare passes a Host name the UI does not know | not an issue here: the container binds `0.0.0.0`, so the UI's own host guard is off; the *gateway's* guard is what `ALLOWED_HOST` controls |

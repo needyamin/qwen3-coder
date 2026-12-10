@@ -24,8 +24,17 @@ answers perfectly, because that request carries the key itself.
 What it changes
 ---------------
 One `elif` in the gateway branch of `Handler._proxy`. When the gateway has a key
-(`COLI_API_KEY`) and the incoming request brings no credential of its own,
+(`COLI_API_KEY`) and the incoming request brings no *gateway* credential,
 inject `Authorization: Bearer <key>` server-side.
+
+"Gateway credential" is the subtle part. A `Basic` Authorization is not one: it
+is the login proxy's (Caddy's), and it is on EVERY request once the UI sits
+behind that proxy. The first version of this patch treated any Authorization
+header as the caller's own and stepped aside - so Caddy's `Basic` was forwarded
+to the gateway, which compares it to `Bearer <key>`, answers 401, and the page
+renders "engine not reachable" again. `Basic` is therefore stripped and
+replaced; only a `Bearer`/`x-api-key` is honoured as the caller's own, which is
+the case this was written for (someone pasting a key into the UI's Settings).
 
 The key never reaches the browser: it is not in the page, not in localStorage,
 not in a response header. The UI becomes an authenticated front door to the
@@ -52,9 +61,19 @@ ANCHOR = (
     '                headers["Authorization"] = auth\n'
 )
 
+# `Basic` is the login proxy's credential, not the gateway's - it must be
+# replaced, not respected. Anything else that looks like a real credential
+# (Bearer, x-api-key) is the caller's own and is left alone.
+_GATEWAY_CRED = (
+    'k.lower() == "x-api-key" and v\n'
+    '                    or (k.lower() == "authorization" and v\n'
+    '                        and not v.lower().startswith("basic "))'
+)
+
 BODY = (
-    "            elif self.api_key and not any("
-    'k.lower() in ("authorization", "x-api-key") for k in headers):\n'
+    "            elif self.api_key and not any(\n"
+    "                    " + _GATEWAY_CRED + "\n"
+    "                    for k, v in headers.items()):\n"
     "                " + MARKER + "\n"
     '                headers["Authorization"] = "Bearer " + self.api_key\n'
 )
@@ -102,9 +121,13 @@ def by_line_scan(src):
     indent = len(lines[assign]) - len(lines[assign].lstrip())
     elif_indent = " " * (indent - 4)
     body_indent = " " * indent
+    inner = body_indent + "    "
     inserted = [
         elif_indent + "elif self.api_key and not any(",
-        body_indent + '    k.lower() in ("authorization", "x-api-key") for k in headers):',
+        inner + 'k.lower() == "x-api-key" and v',
+        inner + 'or (k.lower() == "authorization" and v',
+        inner + '    and not v.lower().startswith("basic "))',
+        inner + "for k, v in headers.items()):",
         body_indent + MARKER,
         body_indent + 'headers["Authorization"] = "Bearer " + self.api_key',
         "",
