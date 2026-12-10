@@ -1,0 +1,83 @@
+# colibri + Qwen3-Coder-30B-A3B Q3 - CPU-only, LAN-reachable.
+#
+#   ./install.sh          # writes .env, then this file is used as-is
+#   docker compose up -d
+#
+# The model is bind-mounted READ-ONLY. It must live on local disk: this model
+# streams experts from disk under memory pressure, and NFS/SMB latency turns
+# that into seconds-per-token.
+#
+# No top-level `name:` key: it is compose v2 only, and install.sh still falls
+# back to docker-compose v1, which rejects the whole file if it is present.
+
+services:
+  colibri:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        ARCH: ${COLI_ARCH:-x86-64-v3}
+    image: colibri-qwen3-coder:local
+    container_name: colibri-qwen3-coder
+    restart: unless-stopped
+
+    ports:
+      # API - what other PCs call. 0.0.0.0 so it is not host-loopback-only.
+      - "0.0.0.0:${API_PORT:-8000}:8000"
+      # Chat UI (web mode only). Harmless if COLI_MODE=serve.
+      - "0.0.0.0:${UI_PORT:-8790}:8790"
+
+    volumes:
+      - "${MODELS_DIR:-./models}:/model:ro"
+      # Writable state: usage history, tuner profile, setup config.
+      # A bind mount (not a named volume) so install.sh can hand ownership to
+      # the container's uid 1000 - Docker creates named volumes as root:root,
+      # which the non-root container cannot write.
+      - "${STATE_DIR:-./state}:/home/colibri/.local/share/colibri"
+
+    environment:
+      COLI_MODE: ${COLI_MODE:-web}
+      COLI_MODEL: /model/${MODEL_SUBDIR:?MODEL_SUBDIR missing - run ./install.sh first}
+      MODEL_ID: ${MODEL_ID:-qwen3-coder-30b-a3b}
+      THREADS: ${THREADS:-}
+      COLI_RAM: ${COLI_RAM:-0}
+      KV_SLOTS: ${KV_SLOTS:-1}
+      MAX_QUEUE: ${MAX_QUEUE:-1}
+      QUEUE_TIMEOUT: ${QUEUE_TIMEOUT:-120}
+      # Cross-origin: any website / port / machine may call the API.
+      CORS_ORIGIN: ${CORS_ORIGIN:-*}
+      # Empty = open. Set API_KEY in .env to require a bearer token.
+      API_KEY: ${API_KEY:-}
+      # Empty = '*' (disables the DNS-rebinding guard). Set to your hostname
+      # or LAN IP to tighten it, e.g. ALLOWED_HOST=192.168.1.50.
+      ALLOWED_HOST: ${ALLOWED_HOST:-}
+      COLI_ALLOW_INSECURE_BIND: "1"
+      PYTHONUNBUFFERED: "1"
+      OMP_WAIT_POLICY: passive
+
+    # A 30B MoE touches a lot of page cache while streaming. Default 64 MB is
+    # not enough for the tokenizer + KV + loader pool.
+    shm_size: "1gb"
+
+    # Expert streaming is latency-bound; don't let the scheduler starve it.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+
+    # Cheap hardening with no functional cost. The container is a single
+    # Python launcher plus one C binary; it needs no capabilities and never
+    # escalates. mem_limit is deliberately NOT set - the model legitimately
+    # needs ~15 of 16 GB and a cap would make it OOM during load instead of
+    # degrading gracefully. Bound concurrency with MAX_QUEUE instead.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"

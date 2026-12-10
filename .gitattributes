@@ -1,0 +1,14 @@
+# Force LF in the repository and on checkout, everywhere.
+#
+# This repo is deployed to Ubuntu. A CRLF install.sh there fails with
+# "$'\r': command not found" - the shebang line becomes
+# "#!/usr/bin/env bash\r", which is not a valid interpreter path. Windows
+# checkouts with core.autocrlf=true would otherwise reintroduce CRLF.
+* text=auto eol=lf
+
+*.sh      text eol=lf
+*.yml     text eol=lf
+*.yaml    text eol=lf
+Dockerfile text eol=lf
+*.md      text eol=lf
+*.example text eol=lf
