@@ -17,7 +17,7 @@
 #
 set -Eeuo pipefail
 
-readonly SCRIPT_VERSION="1.4.2"
+readonly SCRIPT_VERSION="1.4.3"
 # Default model: Ternary-Bonsai-2-9B Q2_0.
 #   model 2.56 GB + image 0.89 + CT OS ~2 + build cache ~1.5 = ~7 GB, so 8 GB
 #   of free disk is enough and 14 GB leaves real room.
@@ -562,8 +562,12 @@ prunable_snapshot() {
     "$root_real"*) : ;;
     *) return 1 ;;                       # resolves outside MODELS_DIR
   esac
-  [[ "$real" == "$root_real$CATALOG_ID" ]] && return 1
-  [[ -n "${MODEL_SUBDIR:-}" && "$real" == "$root_real$MODEL_SUBDIR" ]] && return 1
+  # Never anything INSIDE the model being kept - a nested marker file would
+  # otherwise be "a snapshot that is not the target" and take the model with it.
+  [[ "$real" == "$root_real$CATALOG_ID" || "$real" == "$root_real$CATALOG_ID/"* ]] && return 1
+  [[ -n "${MODEL_SUBDIR:-}" ]] \
+    && [[ "$real" == "$root_real$MODEL_SUBDIR" || "$real" == "$root_real$MODEL_SUBDIR/"* ]] \
+    && return 1
   [[ -f "$d/config.json" || -d "$d/.colibri" || -f "$d/model_index.json" || -f "$d/gguf.json" ]] || return 1
   return 0
 }
@@ -617,7 +621,7 @@ prune_old_models() {
   fi
 
   log "Removing snapshots that are not ${CATALOG_ID}"
-  local root_real d real mb total=0 n=0
+  local root_real d f real mb total=0 n=0
   root_real="$(realpath -m -- "$MODELS_DIR")/"
 
   # The engine keeps the shards open while it runs; deleting underneath a live
@@ -628,28 +632,51 @@ prune_old_models() {
     docker stop colibri-qwen3-coder >/dev/null 2>&1 || true
   fi
 
-  for d in "$MODELS_DIR"/*/; do
-    [[ -d "$d" ]] || continue
-    real="$(realpath -m -- "${d%/}")"
-    if ! prunable_snapshot "${d%/}" "$root_real"; then
-      # Distinguish "not ours" from "reached outside", because the second one is
-      # worth telling the user about.
-      case "$real" in
-        "$root_real"*) : ;;
-        *) [[ -f "$d/config.json" ]] && warn "skipping ${real}: resolves outside ${MODELS_DIR}" ;;
-      esac
-      continue
-    fi
+  # Collect first, delete second: the user sees the whole list before anything
+  # disappears, and a path that fails the safety check cannot be half-removed.
+  #
+  # Depth 1 and 2, not just 1. `coli setup` writes <dir>/<catalog-id>, but an
+  # earlier install, a hand-made import or a models root with one level of
+  # grouping (models/hf/<id>) leaves the snapshot one level down - and that is
+  # exactly the copy that "I deleted it" misses.
+  local -a victims=()
+  while IFS= read -r d; do
+    prunable_snapshot "$d" "$root_real" && victims+=("$d")
+  done < <(find "$MODELS_DIR" -mindepth 1 -maxdepth 2 -type d 2>/dev/null | sort)
 
-    mb=$(du -sm -- "${d%/}" 2>/dev/null | awk '{print $1}')
+  # Loose weights sitting directly in MODELS_DIR belong to no snapshot, so no
+  # marker check can catch them. They are still the old model on disk.
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && victims+=("$f")
+  done < <(find "$MODELS_DIR" -maxdepth 1 -type f \
+             \( -name '*.gguf' -o -name '*.safetensors' \) 2>/dev/null | sort)
+
+  for d in ${victims[@]+"${victims[@]}"}; do
+    real="$(realpath -m -- "$d")"
+    mb=$(du -sm -- "$d" 2>/dev/null | awk '{print $1}')
     mb="${mb:-0}"
-    info "deleting $(basename -- "${d%/}")  (${mb} MB)"
+    if [[ -d "$d" ]]; then
+      info "deleting $(basename -- "$d")/  (${mb} MB)  ${real}"
+    else
+      info "deleting $(basename -- "$d")  (${mb} MB, loose file)  ${real}"
+    fi
     if rm -rf -- "$real"; then
       total=$((total + mb)); n=$((n + 1))
     else
       warn "could not delete ${real} - remove it by hand: sudo rm -rf ${real}"
     fi
   done
+
+  # A symlink pointing at a model outside MODELS_DIR is skipped above by the
+  # containment check. Say so, rather than leaving the user to wonder.
+  while IFS= read -r d; do
+    [[ -L "$d" ]] || continue
+    real="$(realpath -m -- "$d")"
+    case "$real" in
+      "$root_real"*) : ;;
+      *) warn "skipping ${d} -> ${real}: outside ${MODELS_DIR}, not ours to delete" ;;
+    esac
+  done < <(find "$MODELS_DIR" -mindepth 1 -maxdepth 2 -type l 2>/dev/null)
 
   if [[ "$n" -eq 0 ]]; then
     ok "nothing to remove"
@@ -658,8 +685,79 @@ prune_old_models() {
   fi
 }
 
-# Clear the engine's state directory when the model changes.
+# Prove the model directory holds exactly one model.
 #
+# "the prune ran" and "the old model is gone" are different claims, and on a
+# 17 GB disk the second one is the one that matters. Deletion stays predictable
+# (direct children of MODELS_DIR, marker required), so anything that survived
+# deeper down is REPORTED with the exact command to remove it - a recursive
+# `rm -rf` keyed on a name pattern is how a dataset gets deleted by accident.
+verify_single_model() {
+  if [[ "$DO_KEEP_MODELS" -eq 1 || "$DO_DOWNLOAD" -eq 0 ]]; then
+    return 0
+  fi
+
+  log "Verifying the model directory"
+  local keep="${MODEL_SUBDIR:-$CATALOG_ID}"
+  local f n=0
+
+  if [[ ! -d "$MODELS_DIR/$keep" ]]; then
+    warn "${MODELS_DIR}/${keep} is missing - nothing to verify"
+    return 0
+  fi
+
+  # Weights anywhere under MODELS_DIR but not under the model in use. depth 3
+  # reaches models/<a>/<b>/ and stops; deeper than that is not a colibri layout.
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    warn "leftover outside ${keep}/: ${f}"
+    n=$((n + 1))
+  done < <(find "$MODELS_DIR" -mindepth 1 -maxdepth 3 \
+             \( -name '*.gguf' -o -name '*.safetensors' -o -name 'model_index.json' \) \
+             -not -path "${MODELS_DIR}/${keep}/*" -print 2>/dev/null | head -20)
+
+  if [[ "$n" -gt 0 ]]; then
+    warn "${n} file(s) outside ${keep}/ still carry model weights."
+    warn "Remove the directory they sit in, by hand:"
+    warn "  sudo rm -rf <the directory printed above>"
+    warn "The installer will not sweep these up: a recursive delete keyed on a"
+    warn "name pattern is how the wrong directory gets removed."
+  else
+    ok "no model weights anywhere under ${MODELS_DIR} except ${keep}/"
+  fi
+
+  info "${MODELS_DIR} contains:"
+  local d
+  for d in "$MODELS_DIR"/*; do
+    [[ -e "$d" ]] || continue
+    printf '        %s\n' "$(basename -- "$d")"
+  done
+
+  # Two places a second copy can hide OUTSIDE the models directory. Reported,
+  # never deleted: they are not ours to remove, and a wrong guess there costs
+  # more than the disk space it saves.
+  local elsewhere=0 p
+  for p in "${HOME:-/root}/colibri-models" "${HOME:-/root}/.cache/huggingface/hub"; do
+    [[ -d "$p" ]] || continue
+    [[ "$(realpath -m -- "$p")" == "$(realpath -m -- "$MODELS_DIR")" ]] && continue
+    while IFS= read -r f; do
+      [[ -n "$f" ]] || continue
+      warn "another copy outside ${MODELS_DIR}: ${f}"
+      elsewhere=$((elsewhere + 1))
+    # Depth 1 is enough: colibri's own root holds <catalog-id>/ directly, and an
+    # HF cache holds models--<org>--<name>/. Going deeper only lists the files
+    # inside those directories, which is noise on top of the directory itself.
+    done < <(find "$p" -maxdepth 1 \
+               \( -iname '*bonsai*' -o -name '*.gguf' -o -name '*.safetensors' \) \
+               -print 2>/dev/null | head -10)
+  done
+  if [[ "$elsewhere" -gt 0 ]]; then
+    warn "These are outside ${MODELS_DIR}, so this script will not delete them."
+    warn "If you do not want them:  sudo rm -rf <path printed above>"
+  fi
+}
+
+# Clear the engine's state directory when the model changes.#
 # state/ holds setup.json (which model was chosen), install-state.json (resume
 # markers) and the tuner profile. Carried across a switch, setup.json alone
 # makes `coli setup` believe the job is already done, and a tuner profile
@@ -1231,6 +1329,7 @@ main() {
   compose_up
   wait_healthy
   smoke_test
+  verify_single_model
   print_summary
 }
 

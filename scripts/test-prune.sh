@@ -14,6 +14,7 @@ trap 'rm -rf "$SANDBOX" 2>/dev/null || true' EXIT
 
 mkdir -p "$SANDBOX/models/bonsai-27b" "$SANDBOX/models/bonsai-9b" \
          "$SANDBOX/models/not-a-model" "$SANDBOX/outside/bonsai-27b" \
+         "$SANDBOX/models/hf/bonsai-27b" "$SANDBOX/models/bonsai-9b/nested" \
          "$SANDBOX/state/logs"
 
 # Real snapshots carry a marker and a shard.
@@ -23,6 +24,19 @@ printf '{"model_type":"qwen3"}\n' > "$SANDBOX/models/bonsai-27b/config.json"
 
 head -c 500000 /dev/zero > "$SANDBOX/models/bonsai-9b/Ternary-Bonsai-2-9B-Q2_0.gguf"
 printf '{"model_type":"qwen3"}\n' > "$SANDBOX/models/bonsai-9b/config.json"
+
+# A second copy one level down (models/hf/<id>), the shape a hand-made import or
+# an older layout leaves behind. Must go too - this is the copy that "I deleted
+# it" misses.
+head -c 300000 /dev/zero > "$SANDBOX/models/hf/bonsai-27b/Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf"
+printf '{"model_type":"qwen3"}\n' > "$SANDBOX/models/hf/bonsai-27b/config.json"
+
+# A marker file INSIDE the model being kept. It must survive: "a snapshot that
+# is not the target" must never match a path under the target.
+printf '{"model_type":"qwen3"}\n' > "$SANDBOX/models/bonsai-9b/nested/config.json"
+
+# Loose weights directly in models/, belonging to no snapshot.
+head -c 100000 /dev/zero > "$SANDBOX/models/stray-27b.gguf"
 
 # Not a snapshot: no marker. Must survive.
 echo "holiday photos" > "$SANDBOX/models/not-a-model/IMG_0001.jpg"
@@ -69,6 +83,10 @@ echo "=== assertions ==="
 fail=0
 [[ -d "$SANDBOX/models/bonsai-9b" ]]        || { echo "FAIL: target was deleted"; fail=1; }
 [[ ! -e "$SANDBOX/models/bonsai-27b" ]]     || { echo "FAIL: old model survived"; fail=1; }
+[[ ! -e "$SANDBOX/models/hf/bonsai-27b" ]]  || { echo "FAIL: the nested copy survived"; fail=1; }
+[[ ! -e "$SANDBOX/models/stray-27b.gguf" ]] || { echo "FAIL: the loose weight file survived"; fail=1; }
+[[ -f "$SANDBOX/models/bonsai-9b/nested/config.json" ]] \
+  || { echo "FAIL: deleted a marker file INSIDE the kept model"; fail=1; }
 [[ -d "$SANDBOX/models/not-a-model" ]]      || { echo "FAIL: unrelated dir was deleted"; fail=1; }
 [[ -d "$SANDBOX/outside/bonsai-27b" ]]      || { echo "FAIL: symlink target was deleted"; fail=1; }
 if [[ "$HAVE_SYMLINK" -eq 1 ]]; then

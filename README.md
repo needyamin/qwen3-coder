@@ -50,10 +50,12 @@ before the download:
 1. **The running container**, because the engine holds the old shards open.
 2. **Every other snapshot in `models/`** — with each path and size printed
    first. Only directories that carry a colibri marker (`config.json`,
-   `.colibri`, `model_index.json`, `gguf.json`) are touched, only direct children
-   of `models/` are considered, and a path that resolves outside `models/`
-   (a symlink) is skipped with a warning. The snapshot being installed is never
-   deleted.
+   `.colibri`, `model_index.json`, `gguf.json`) are touched, and only at depth 1
+   or 2, so a copy left one level down (`models/hf/<id>`) goes too. Loose
+   `.gguf`/`.safetensors` files sitting directly in `models/` belong to no
+   snapshot and are removed as well. A path that resolves outside `models/`
+   (a symlink) is skipped with a warning, and nothing inside the snapshot being
+   installed is ever touched. The snapshot being installed is never deleted.
 3. **The contents of `state/`** — `setup.json` says which model was chosen,
    `install-state.json` holds resume markers, and the tuner profile was measured
    on the old model. Left in place, the first one alone makes `coli setup` think
@@ -74,6 +76,14 @@ Two ways to opt out:
 this step. The size guard also got stricter: a snapshot now has to be at least
 85% of the catalog's documented size, so a download that stopped halfway is
 re-downloaded instead of served.
+
+At the end of the run the installer **verifies** the result instead of assuming
+it: it walks `models/` to depth 3 for weight files outside the model in use,
+prints what the directory actually contains, and checks `~/colibri-models` and
+`~/.cache/huggingface/hub` for a second copy — reporting those with the command
+to remove them, never deleting them, because they are outside `models/` and a
+wrong guess there costs more than the disk it saves. "The prune ran" and "the old
+model is gone" are different claims; this is the second one.
 
 
 ## Files
@@ -369,6 +379,7 @@ The container runs as uid 1000 with `cap_drop: ALL`, `no-new-privileges` and
 | `MODEL_SUBDIR missing` | `.env` absent or model incomplete | run `./install.sh` |
 | **old model still served after a switch** | container not recreated, or the snapshot was never replaced | `./install.sh` recreates on a `.env` change; check `grep MODEL_SUBDIR .env` and `ls models/` |
 | **`models/` still holds the old snapshot** | `--keep-models` or `--skip-download` was used | run `./install.sh` with neither |
+| Old model still there after a full run | the copy is outside `models/` (colibri's default root, an HF cache), which the installer reports but never deletes | read the `another copy outside` warning and `sudo rm -rf` that path |
 | Download restarts from zero every run | the snapshot is under 85% of the catalog size, so it counts as interrupted | let it finish, or `--skip-download` once you have verified it by hand |
 | API up, UI dead | `web` mode needs 8790 | check `--ui-port`, or use `--serve-only` |
 | **UI unreachable, nothing on 8790** | the login proxy did not start | `docker compose --profile ui ps`; the engine no longer publishes 8790 itself |
