@@ -17,7 +17,7 @@
 #
 set -Eeuo pipefail
 
-readonly SCRIPT_VERSION="1.2.0"
+readonly SCRIPT_VERSION="1.3.0"
 # Default model chosen to fit a 14 GB disk budget:
 #   model 7.9 GB + image 0.89 + CT OS ~2 + build cache ~1.5 = ~12.3 GB
 # Leaves ~1.7 GB headroom. qwen3-coder-q3 (13.8 GB) does NOT fit 14 GB - use
@@ -61,6 +61,12 @@ THREADS=""
 RAM_BUDGET=0            # 0 = engine auto
 API_KEY=""
 AUTH_MODE="auto"        # auto = generate a key, off = explicit opt-out
+# The chat UI's own login. Separate from the API key on purpose: the key is a
+# machine credential that the UI proxy injects server-side, the login is what a
+# human types. Sharing one secret would mean handing out API access to log in.
+UI_USER="admin"
+UI_PASSWORD=""
+UI_AUTH_MODE="auto"     # auto = generate a login, off = leave the UI open
 CORS_ORIGIN="*"
 ALLOWED_HOST=""
 COLI_MODE="web"
@@ -98,6 +104,11 @@ Network
   --allowed-host H   comma-separated Host headers to trust, e.g.
                      192.168.1.50,colibri.lan. Omit = '*' (guard disabled).
 
+Chat UI login
+  --ui-user NAME     login username for the chat UI (default: admin)
+  --ui-password PW   login password (default: auto-generated, kept in .env)
+  --no-ui-auth       leave the chat UI open to anyone who can reach it
+
 Performance
   --threads N        OpenMP threads (default: physical cores)
   --ram N            RAM budget in GB for the expert set (default: 0 = auto)
@@ -124,6 +135,9 @@ while [[ $# -gt 0 ]]; do
     --cors-origin)    CORS_ORIGIN="${2:?}"; shift 2 ;;
     --api-key)        API_KEY="${2:?}"; AUTH_MODE="set"; shift 2 ;;
     --no-auth)        AUTH_MODE="off"; shift ;;
+    --ui-user)        UI_USER="${2:?}"; shift 2 ;;
+    --ui-password)    UI_PASSWORD="${2:?}"; UI_AUTH_MODE="set"; shift 2 ;;
+    --no-ui-auth)     UI_AUTH_MODE="off"; shift ;;
     --allowed-host)   ALLOWED_HOST="${2:?}"; shift 2 ;;
     --threads)        THREADS="${2:?}"; shift 2 ;;
     --ram)            RAM_BUDGET="${2:?}"; shift 2 ;;
@@ -148,6 +162,32 @@ MODELS_DIR="${MODELS_DIR:-$SCRIPT_DIR/models}"
 STATE_DIR="$SCRIPT_DIR/state"
 VENDOR_DIR="$SCRIPT_DIR/vendor/colibri"
 ENV_FILE="$SCRIPT_DIR/.env"
+CADDY_DIR="$SCRIPT_DIR/caddy"
+
+# The `ui` compose profile (the login proxy) is activated only when there is a
+# UI to protect. Keeping it out of serve-only runs means no container holding a
+# port and answering 502.
+DC_PROFILE=()
+[[ "$COLI_MODE" == "web" ]] && DC_PROFILE=(--profile ui)
+
+# One place that knows how to call compose, so the profile can never be
+# forgotten on `up` but remembered on `down` (which would orphan the proxy).
+dc() {
+  # shellcheck disable=SC2086
+  $DC ${DC_PROFILE[@]+"${DC_PROFILE[@]}"} --env-file "$ENV_FILE" "$@"
+}
+
+# docker, with Git Bash's argument rewriting switched off.
+#
+# MSYS rewrites any argument that looks like a POSIX path into a Windows path
+# before a native binary sees it. Helpful for host paths, catastrophic for
+# container paths: `-v host:/etc/caddy/Caddyfile:ro` reached Docker as
+# `-v host:C:/Program Files/Git/etc/caddy/Caddyfile:ro`, and Caddy reported the
+# config file as missing while the file sat right there. Both variables are
+# simply unset on Linux, so this is a no-op on the target host.
+dk() {
+  MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' docker "$@"
+}
 
 # ------------------------------------------------------------ docker discovery
 DC=""
@@ -275,8 +315,12 @@ port_in_use() {
 # container is still holding it - which is not a conflict at all, it is the
 # thing we are about to recreate.
 port_held_by_us() {
-  local p="$1"
-  docker port colibri-qwen3-coder 2>/dev/null | grep -qE "[:.]${p}\$"
+  local p="$1" c
+  # Two containers can publish ports now: the engine and the UI login proxy.
+  for c in colibri-qwen3-coder colibri-ui-auth; do
+    docker port "$c" 2>/dev/null | grep -qE "[:.]${p}\$" && return 0
+  done
+  return 1
 }
 
 require_port() {
@@ -353,8 +397,9 @@ preflight() {
   machine_report
 
   require_port "$API_PORT"
-  # Checked unconditionally: compose always publishes the UI port, so a
-  # collision fails `up` even in --serve-only mode.
+  # The UI port is published by the login proxy when COLI_MODE=web, and by
+  # nothing at all in --serve-only. Checked unconditionally so a collision is
+  # reported here rather than as a compose error halfway through.
   require_port "$UI_PORT"
 
   if [[ -z "$THREADS" ]]; then
@@ -389,7 +434,7 @@ fetch_sources() {
     else
       # No git on the host: let the container do it, then copy the tree out.
       info "git missing on host - fetching inside a throwaway container"
-      docker run --rm -v "$(dirname "$VENDOR_DIR"):/out" debian:stable-slim \
+      dk run --rm -v "$(dirname "$VENDOR_DIR"):/out" debian:stable-slim \
         sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates >/dev/null && git clone --depth 1 '"$REPO_URL"' /out/colibri'
     fi
   fi
@@ -457,7 +502,7 @@ download_model() {
     # Run as the INVOKING user, not root: files land owned by whoever will
     # need to read them, and a non-root install never creates root-owned
     # files it cannot later chmod.
-    docker run --rm "${tty[@]}" \
+    dk run --rm "${tty[@]}" \
       --user "$(id -u):$(id -g)" \
       -v "$(to_host_path "$MODELS_DIR"):/model" \
       -v "$(to_host_path "$STATE_DIR"):/home/colibri/.local/share/colibri" \
@@ -544,6 +589,116 @@ resolve_auth() {
   fi
 }
 
+# ------------------------------------------------------------------ UI login
+# The chat UI ships with no authentication. That is fine on a laptop and wrong
+# here: the UI proxies /v1 with the gateway key injected server-side, so whoever
+# opens the page gets the model, and the model is this CPU. A bot sweeping the
+# tunnel hostname costs nothing to run and everything to serve.
+#
+# So the UI is no longer published directly. A Caddy sidecar sits on the host
+# port, demands a password, and only then proxies to 8790. Same defaults as the
+# API key: generate one, keep it in .env, reuse it on re-run so a re-install
+# never silently locks the user out of their own UI.
+resolve_ui_auth() {
+  if [[ "$COLI_MODE" != "web" ]]; then
+    UI_AUTH_MODE="off"
+    return 0
+  fi
+
+  log "Chat UI login"
+  case "$UI_AUTH_MODE" in
+    off)
+      UI_PASSWORD=""
+      warn "the chat UI will be OPEN - anyone who can reach port ${UI_PORT} gets this CPU"
+      ;;
+    set)
+      [[ -n "$UI_PASSWORD" ]] || die "--ui-password was given but empty; use --no-ui-auth to leave the UI open"
+      ;;
+    auto)
+      if [[ -f "$ENV_FILE" ]]; then
+        UI_PASSWORD=$(sed -n "s/^UI_PASSWORD='\{0,1\}\([^']*\)'\{0,1\}$/\1/p" "$ENV_FILE" | head -n1)
+      fi
+      if [[ -n "${UI_PASSWORD:-}" ]]; then
+        info "reusing the existing login from .env"
+      else
+        UI_PASSWORD=$(gen_key | cut -c1-24)
+        info "generated a login (pass --no-ui-auth to disable, --ui-password to choose your own)"
+      fi
+      ;;
+    *)
+      die "internal: bad UI_AUTH_MODE '${UI_AUTH_MODE}'"
+      ;;
+  esac
+
+  [[ -z "$UI_PASSWORD" ]] && return 0
+
+  # The password is written to .env, which cannot encode a quote or a newline.
+  # It is handed to `caddy hash-password` as a single argv item, so spaces, '#'
+  # and '$' are all safe; only those two characters are not.
+  case "$UI_PASSWORD" in
+    *\'*)    die "UI password may not contain a single quote" ;;
+    *$'\n'*) die "UI password may not contain a newline" ;;
+  esac
+  [[ "$UI_USER" =~ ^[A-Za-z0-9._-]+$ ]] \
+    || die "UI username may only use A-Z a-z 0-9 . _ - (got '${UI_USER}')"
+}
+
+# Render caddy/Caddyfile from caddy/Caddyfile.in.
+#
+# The bcrypt hash is written into the file rather than passed through .env:
+# compose interpolates '$', and every bcrypt hash starts '$2a$'. A hash that
+# lost a character there would lock the user out with a config that looks fine.
+render_caddyfile() {
+  [[ "$COLI_MODE" == "web" ]] || return 0
+
+  local template="$CADDY_DIR/Caddyfile.in"
+  [[ -f "$template" ]] || die "missing ${template} - re-clone the repo"
+
+  local block
+  if [[ -z "$UI_PASSWORD" ]]; then
+    block=$'\t# UI login is OFF (--no-ui-auth): this port proxies straight to the\n\t# chat UI. Anyone who can reach it can use this machine.'
+  else
+    local hash
+    hash=$(dk run --rm --entrypoint caddy caddy:2-alpine \
+             hash-password --plaintext "$UI_PASSWORD" 2>/dev/null) \
+      || die "could not hash the UI password (docker run caddy:2-alpine failed)"
+    hash=$(printf '%s' "$hash" | tr -d '\r\n')
+    # A bcrypt hash from caddy always starts '$2'. Anything else means the
+    # command failed in a way that still exited 0, and Caddy would reject it.
+    [[ "$hash" == \$2* ]] || die "unexpected output from 'caddy hash-password': ${hash}"
+    block=$(printf '\t# The login. bcrypt, cost 14 (caddy default).\n\tbasic_auth {\n\t\t%s %s\n\t}' \
+              "$UI_USER" "$hash")
+  fi
+
+  # awk, not sed: the hash contains '/' and '$', both of which sed would treat
+  # as syntax. ENVIRON carries the block without shell re-expansion.
+  UI_AUTH_BLOCK="$block" awk '
+    $0 == "@UI_AUTH_BLOCK@" { print ENVIRON["UI_AUTH_BLOCK"]; next }
+    { print }
+  ' "$template" > "$CADDY_DIR/Caddyfile.tmp" \
+    || die "could not render ${CADDY_DIR}/Caddyfile"
+  mv "$CADDY_DIR/Caddyfile.tmp" "$CADDY_DIR/Caddyfile"
+
+  # Format, then validate. `caddy fmt` is not cosmetic here: it normalises the
+  # indentation the awk step produced, and Caddy warns on every start otherwise.
+  # Validate is what makes a typo fail now instead of as a container that
+  # restarts forever with the port published and nothing behind it - which looks
+  # exactly like "the UI is broken".
+  local out
+  if ! out=$(dk run --rm -v "$(to_host_path "$CADDY_DIR"):/etc/caddy" caddy:2-alpine \
+        sh -c 'caddy fmt --overwrite /etc/caddy/Caddyfile >/dev/null 2>&1 || exit 1
+               caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile' 2>&1); then
+    printf '%s\n' "$out" >&2
+    die "refusing to start a UI proxy with a config Caddy rejects"
+  fi
+
+  if [[ -n "$UI_PASSWORD" ]]; then
+    ok "login required: user '${UI_USER}' (password in .env)"
+  else
+    warn "no login - the UI is reachable by anyone who finds the port"
+  fi
+}
+
 # Values are emitted single-quoted with a compose-compatible escape, so a key
 # containing $, #, spaces or " survives the .env parser and compose's own
 # ${VAR} interpolation. A single quote inside a value is the one thing compose
@@ -578,18 +733,23 @@ write_env() {
     printf 'CORS_ORIGIN=%s\n'    "$(env_quote "$CORS_ORIGIN")"
     printf 'ALLOWED_HOST=%s\n'   "$(env_quote "$ALLOWED_HOST")"
     printf 'API_KEY=%s\n'        "$(env_quote "$API_KEY")"
+    printf 'UI_USER=%s\n'        "$(env_quote "$UI_USER")"
+    printf 'UI_PASSWORD=%s\n'    "$(env_quote "$UI_PASSWORD")"
+    # Absolute so compose finds the rendered Caddyfile no matter where `up` is
+    # run from. install.sh cd's to SCRIPT_DIR, but a hand-run `docker compose`
+    # may not.
+    printf 'CADDYFILE=%s\n'      "$(env_quote "$(to_host_path "$CADDY_DIR")/Caddyfile")"
     printf 'COLI_ARCH=%s\n'      "$(env_quote "$ARCH")"
   } >"$tmp"
-  chmod 600 "$tmp"          # may contain an API key
+  chmod 600 "$tmp"          # holds the API key and the UI password
   mv "$tmp" "$ENV_FILE"
   ok "configuration written"
 }
 
 # ---------------------------------------------------------------------- runtime
 compose_up() {
-  log "Starting container"
-  # shellcheck disable=SC2086
-  $DC --env-file "$ENV_FILE" up -d --no-build
+  log "Starting containers"
+  dc up -d --no-build
 
   # `up -d` recreates a container whose image changed, but it decides that from
   # the compose file and the image tag. If the tag was rebuilt underneath a
@@ -600,11 +760,10 @@ compose_up() {
   image_id=$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || true)
   if [[ -n "$running" && -n "$image_id" && "$running" != "$image_id" ]]; then
     info "running container predates the current image - recreating"
-    # shellcheck disable=SC2086
-    $DC --env-file "$ENV_FILE" up -d --no-build --force-recreate
+    dc up -d --no-build --force-recreate
   fi
 
-  ok "container started"
+  ok "containers started"
 }
 
 wait_healthy() {
@@ -676,10 +835,16 @@ smoke_test() {
   # non-loopback peer, which is precisely what a Cloudflare tunnel or a reverse
   # proxy looks like. This is the probe that catches a UI reporting "No model,
   # engine not reachable" while curl against :8000 works perfectly.
+  #
+  # Order matters: the authenticated probe first, because it is the one that
+  # retries while the login proxy and the UI come up. Only once something
+  # answers do we ask the second question - does it answer without credentials?
   if [[ "$COLI_MODE" == "web" ]]; then
-    local viaui="" rc=1 i
+    local viaui="" rc=1 i authui=()
+    [[ -n "$UI_PASSWORD" ]] && authui=(-u "${UI_USER}:${UI_PASSWORD}")
     for i in $(seq 1 10); do
-      viaui=$(curl -fsS --max-time 5 "http://127.0.0.1:${UI_PORT}/v1/models" 2>&1) \
+      viaui=$(curl -fsS --max-time 5 ${authui[@]+"${authui[@]}"} \
+                "http://127.0.0.1:${UI_PORT}/v1/models" 2>&1) \
         && { rc=0; break; }
       sleep 2
     done
@@ -693,6 +858,22 @@ smoke_test() {
     else
       warn "no chat UI answering on :${UI_PORT} (COLI_MODE=${COLI_MODE})"
       info "$(printf '%s' "$viaui" | head -c 200)"
+    fi
+
+    # 2b: the door must be SHUT. A UI that answers 200 to an anonymous request
+    # means the login proxy is missing, misconfigured, or bypassed - and that is
+    # the one failure this whole arrangement exists to prevent.
+    if [[ -n "$UI_PASSWORD" ]]; then
+      local anon
+      anon=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+               "http://127.0.0.1:${UI_PORT}/v1/models" 2>/dev/null || echo 000)
+      case "$anon" in
+        401) ok "the chat UI refuses an anonymous request (401)" ;;
+        000) warn "nothing answering on :${UI_PORT} - the login proxy may not have started"
+             warn "Check: docker compose --profile ui ps" ;;
+        *)   warn "the chat UI answered HTTP ${anon} with NO credentials."
+             warn "The login is not in front of it. Check: docker compose --profile ui ps" ;;
+      esac
     fi
   fi
 
@@ -741,6 +922,9 @@ print_summary() {
   printf '  API (OpenAI)  http://%s:%s/v1\n' "$ip" "$API_PORT"
   printf '  API (local)   http://127.0.0.1:%s/v1\n' "$API_PORT"
   [[ "$COLI_MODE" == "web" ]] && printf '  Chat UI       http://%s:%s\n' "$ip" "$UI_PORT"
+  if [[ "$COLI_MODE" == "web" && -n "$UI_PASSWORD" ]]; then
+    printf '  UI login      %s  /  %s\n' "$UI_USER" "$UI_PASSWORD"
+  fi
   printf '  Model id      %s\n' "$MODEL_LABEL"
 
   printf '\n%s\n' "${C_BOLD}Call it from another PC${C_RESET}"
@@ -768,14 +952,20 @@ print_summary() {
     printf '  website a browser on your LAN visits can call it too.\n'
     printf '  To close it:  ./install.sh   (a key is generated by default)\n'
   fi
+  if [[ "$COLI_MODE" == "web" && -z "$UI_PASSWORD" ]]; then
+    printf '\n%s\n' "${C_YEL}${C_BOLD}Security${C_RESET}"
+    printf '  The chat UI has NO login. Anyone who can reach port %s - a bot\n' "$UI_PORT"
+    printf '  sweeping the tunnel hostname included - can chat, which means they\n'
+    printf '  can use this CPU. To close it:  ./install.sh   (a login is\n'
+    printf '  generated by default), or ./install.sh --ui-password <secret>\n'
+  fi
   printf '\n'
 }
 
 do_down() {
   log "Stopping"
-  # shellcheck disable=SC2086
-  $DC --env-file "$ENV_FILE" down 2>/dev/null || $DC down 2>/dev/null || true
-  ok "container removed (model in ${MODELS_DIR} and the image are kept)"
+  dc down 2>/dev/null || $DC down 2>/dev/null || true
+  ok "containers removed (model in ${MODELS_DIR} and the image are kept)"
   exit 0
 }
 
@@ -795,6 +985,8 @@ main() {
   build_image
   download_model
   resolve_auth
+  resolve_ui_auth
+  render_caddyfile
   write_env
   compose_up
   wait_healthy
@@ -802,4 +994,9 @@ main() {
   print_summary
 }
 
-main "$@"
+# Run only when executed, not when sourced. Sourcing defines the functions and
+# changes nothing - which is how the renderer for caddy/Caddyfile gets tested
+# without deploying anything.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

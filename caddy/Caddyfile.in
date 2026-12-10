@@ -1,0 +1,48 @@
+# Template. install.sh renders this into ./caddy/Caddyfile.
+#
+# Why a template and not a static Caddyfile: `basic_auth` with an empty user
+# list is a config error, so the block has to be absent - not empty - when the
+# login is turned off with --no-ui-auth. The rendered file also carries the
+# bcrypt hash, which contains '$' and would be mangled by compose interpolation
+# if it travelled through .env instead.
+#
+# The placeholder is a whole line and is replaced by awk, never by sed: a
+# bcrypt hash contains '/' and '$'.
+
+{
+	# No admin API. Nothing reconfigures this at runtime, and leaving 2019 open
+	# would be a second way to rewrite the proxy's rules.
+	admin off
+
+	# Plain HTTP in, always: the TLS handshake happens at the tunnel (Cloudflare)
+	# or at whatever reverse proxy sits in front. Asking Caddy for a certificate
+	# here would only produce ACME failures for a hostname it cannot resolve.
+	auto_https off
+}
+
+# 8080 inside the container. compose maps the host's UI_PORT onto it, so the
+# tunnel and every existing bookmark keep pointing at the same port as before.
+:8080 {
+	# Compress ONLY the page itself. Never the API paths: a chat reply is
+	# text/event-stream, and compressing a stream forces the proxy to buffer it,
+	# so the answer arrives in one lump instead of typing out. The page is ~450 KB
+	# of inlined HTML/CSS/JS, which is worth the gzip.
+	@page path / /index.html
+	encode @page gzip
+
+@UI_AUTH_BLOCK@
+
+	reverse_proxy colibri:8790 {
+		# Belt and braces for the same reason as above: -1 means "flush every
+		# write immediately", so SSE chunks leave as they are produced.
+		flush_interval -1
+	}
+
+	# Nothing here should be indexed, framed, or sniffed into something else.
+	header {
+		X-Robots-Tag "noindex, nofollow, noarchive"
+		X-Frame-Options "SAMEORIGIN"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+	}
+}

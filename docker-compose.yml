@@ -24,8 +24,11 @@ services:
     ports:
       # API - what other PCs call. 0.0.0.0 so it is not host-loopback-only.
       - "0.0.0.0:${API_PORT:-8000}:8000"
-      # Chat UI (web mode only). Harmless if COLI_MODE=serve.
-      - "0.0.0.0:${UI_PORT:-8790}:8790"
+      # The chat UI is deliberately NOT published here. It has no login of its
+      # own, so publishing 8790 would be a second, unlocked door next to the
+      # `ui` service below. Reachable only through that proxy.
+    expose:
+      - "8790"
 
     volumes:
       - "${MODELS_DIR:-./models}:/model:ro"
@@ -87,3 +90,58 @@ services:
       options:
         max-size: "20m"
         max-file: "3"
+
+  # The login in front of the chat UI.
+  #
+  # Why this exists: colibri's UI has no authentication of its own. Anything
+  # that can reach 8790 - a bot sweeping the tunnel hostname, a neighbour on the
+  # LAN, a page you left open - can drive the model, and the model is the CPU.
+  # A bearer key protects the API but the UI proxies /v1 with the key injected
+  # server-side (scripts/patch-ui-key.py), so the UI itself is a full-access
+  # door. This proxy is the only published door to it, and it asks for a
+  # password before it proxies a single byte.
+  #
+  # In a profile, not always-on: `--serve-only` has no UI, and a container
+  # serving 502 while holding a port would be dead weight. install.sh activates
+  # it with `--profile ui` when COLI_MODE=web.
+  ui:
+    profiles: ["ui"]
+    image: caddy:2-alpine
+    container_name: colibri-ui-auth
+    restart: unless-stopped
+    depends_on:
+      - colibri
+
+    ports:
+      # The host port users and the tunnel already point at. Inside, Caddy
+      # listens on 8080 - not 8790 - so that "the port the tunnel hits" and
+      # "the port colibri listens on" can never be confused again.
+      - "0.0.0.0:${UI_PORT:-8790}:8080"
+
+    volumes:
+      # Rendered by install.sh from caddy/Caddyfile.in: it carries the bcrypt
+      # hash, which cannot travel through .env intact ('$' is compose syntax).
+      - "${CADDYFILE:-./caddy/Caddyfile}:/etc/caddy/Caddyfile:ro"
+
+    # No /data or /config volume: admin is off and auto_https is off, so this
+    # process writes nothing. Mounting them would only reintroduce the
+    # root-owned-named-volume problem that uid 1000 cannot write.
+
+    environment:
+      # Keep Caddy's autosave out of the read-only config mount.
+      XDG_DATA_HOME: /tmp/caddy-data
+      XDG_CONFIG_HOME: /tmp/caddy-config
+
+    # No capabilities: 8080 is above 1024, and the config is read-only.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "2"
+

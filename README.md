@@ -46,6 +46,8 @@ Switch with one flag:
 | `entrypoint.sh` | Builds the CLI from env vars. Omits `--api-key`/`--cors-origin` when unset. |
 | `docker-compose.yml` | Ports, mounts, limits, restart policy, hardening. |
 | `scripts/patch-ui-key.py` | Runs in the image build: makes the UI's `/v1` proxy authenticate a browser that is not on this box (see trap 7). Fails the build loudly if upstream refactors the anchor. |
+| `caddy/Caddyfile.in` | Template for the login proxy in front of the chat UI. Rendered by `install.sh`, validated before it is used. |
+| `caddy/test-render.sh` | Harness for the renderer: generated login, reuse from `.env`, hostile passwords, `--no-ui-auth`, `serve-only`. Deploys nothing. |
 | `.env.example` | Every knob, annotated. `install.sh` generates the real `.env`. |
 
 ## What a fresh box needs
@@ -123,6 +125,14 @@ The honest consequence: whoever can open the UI can use the model, so 8790 is a
 full-access surface. Publish it through Cloudflare Access, or keep it on the LAN
 and expose only 8000 with the key.
 
+**8. The UI port must not be published by the engine container.** Once the UI
+proxies `/v1` with the key injected, the page is a full-access client — so a
+`8790` published straight from the engine is a second door with no lock, and any
+login put in front of the first one is theatre. That is why `docker-compose.yml`
+now only `expose`s 8790 and a separate `ui` service (Caddy, in the `ui` profile)
+owns the host port. If you add a port mapping back "just for testing", you have
+removed the login.
+
 ## Options
 
 ```
@@ -130,6 +140,9 @@ and expose only 8000 with the key.
 ./install.sh --no-install-docker      # never touch the host's packages
 ./install.sh --no-auth                # open API, no bearer token
 ./install.sh --api-key 'my-token'     # choose your own key
+./install.sh --ui-password 's3cret'   # choose the chat UI login
+./install.sh --ui-user me             # rename the chat UI account
+./install.sh --no-ui-auth             # open chat UI, no login
 ./install.sh --serve-only             # no chat UI, API only
 ./install.sh --allowed-host 192.168.1.50,colibri.lan
 ./install.sh --cors-origin https://app.example.com
@@ -147,9 +160,9 @@ and expose only 8000 with the key.
 ## Endpoints
 
 ```
-http://<server-ip>:8000/v1      OpenAI-compatible API
+http://<server-ip>:8000/v1      OpenAI-compatible API      bearer token
 http://<server-ip>:8000/health  liveness + max_tokens
-http://<server-ip>:8790         chat UI (web mode)
+http://<server-ip>:8790         chat UI (web mode)         login (admin / see .env)
 ```
 
 ```bash
@@ -157,8 +170,11 @@ export COLI_KEY=<printed by install.sh>
 curl http://<server-ip>:8000/v1/chat/completions \
   -H "Authorization: Bearer $COLI_KEY" \
   -H 'Content-Type: application/json' \
-  -d '{"model":"qwen3-coder-30b-a3b","messages":[{"role":"user","content":"hi"}]}'
+  -d '{"model":"ternary-bonsai-2.5-27b","messages":[{"role":"user","content":"hi"}]}'
 ```
+
+The chat UI asks for the login above in a browser dialog. From a script, the
+same thing is `curl -u admin:<password> http://<server-ip>:8790/`.
 
 ## Performance on a 16 GB / 6th-gen i7
 
@@ -180,10 +196,54 @@ Disk budget for the default: **7.9 GB model + 0.89 image + ~2 CT OS + ~1.5 build
 cache ≈ 12.3 GB.** The installer requires 16 GB free by default; override with
 `--min-disk N` if you have measured your own headroom.
 
+## Login for the chat UI
+
+The chat UI has **no authentication of its own** — upstream assumes you run it on
+`127.0.0.1` and open it yourself. Behind a tunnel that assumption is gone: anyone
+who finds the hostname can chat, and chatting is this CPU. The API key does not
+help here, because the UI proxies `/v1` with the key injected server-side
+(see trap 7) — the page *is* a full-access client.
+
+So the UI is no longer published. A Caddy sidecar (`colibri-ui-auth`) owns the
+host port, asks for a password, and only then proxies to `8790`:
+
+```
+browser ──▶ :8790 (Caddy, basic auth) ──▶ colibri:8790 (UI) ──▶ :8000 (gateway)
+```
+
+```bash
+./install.sh                          # generates a login, prints it at the end
+./install.sh --ui-password 's3cret'   # choose your own
+./install.sh --ui-user me             # rename the account (default: admin)
+./install.sh --no-ui-auth             # leave the UI open (not recommended)
+```
+
+`install.sh` reuses the password from `.env` on re-run, so re-installing never
+locks you out. To rotate it, edit `UI_PASSWORD` in `.env` and re-run: the bcrypt
+hash in `caddy/Caddyfile` is regenerated from it. Only the hash is written to
+that file — the password itself lives in `.env` (mode 600) and in your head.
+
+**Two things worth knowing:**
+
+- **Leave the UI's Settings → Connection → key field empty.** The browser sends
+  its basic-auth credential as `Authorization: Basic …`; if the page also sets
+  `Authorization: Bearer …` it *replaces* it, and every request 401s. You never
+  need that field — the proxy injects the key server-side.
+- **Basic auth is only as private as the transport.** It is plaintext inside the
+  header. Behind the Cloudflare tunnel that is TLS, so fine; over plain HTTP on a
+  shared network it is not.
+
+If you already front this with **Cloudflare Access** (Zero Trust → Access →
+Applications → your hostname, policy = "emails ending in @yourdomain"), keep it
+on. Access blocks at the edge, so a bot sweep costs you nothing at all — not even
+a TCP handshake — and it supports real identity (Google, GitHub, one-time PIN)
+instead of one shared password. The Caddy login is the fallback for when there is
+no such proxy in front.
+
 ## Security
 
 The defaults are **auth on, CORS open** — a key is generated unless you pass
-`--no-auth`.
+`--no-auth`, and a UI login unless you pass `--no-ui-auth`.
 
 **The threat model that matters is your browser, not your neighbours.** Any web
 page that a browser on your LAN loads can send a `POST` to `http://<server>:8000`
@@ -218,7 +278,14 @@ sudo ufw enable
 **Do not port-forward this to the internet.** It has no TLS, no rate limiting,
 and the engine parses untrusted model files with a C parser. The engine's own
 refusal to bind non-loopback without an explicit opt-in is telling you the same
-thing.
+thing. If you need it outside the LAN, put a tunnel in front — and then put
+Access in front of the tunnel, because a public hostname is swept by bots within
+hours and every one of those requests is answered by this CPU unless something
+upstream says no.
+
+The chat UI port is a full-access door even with the API key set, which is why it
+is behind the login proxy and not published directly. See
+[Login for the chat UI](#login-for-the-chat-ui).
 
 The container runs as uid 1000 with `cap_drop: ALL`, `no-new-privileges` and
 `pids_limit`. `mem_limit` is deliberately *not* set: the model legitimately needs
@@ -234,6 +301,11 @@ The container runs as uid 1000 with `cap_drop: ALL`, `no-new-privileges` and
 | Container restarting in a loop | model unreadable by uid 1000 | `sudo chown -R 1000:1000 models state` |
 | `MODEL_SUBDIR missing` | `.env` absent or model incomplete | run `./install.sh` |
 | API up, UI dead | `web` mode needs 8790 | check `--ui-port`, or use `--serve-only` |
+| **UI unreachable, nothing on 8790** | the login proxy did not start | `docker compose --profile ui ps`; the engine no longer publishes 8790 itself |
+| **UI answers with no login prompt** | `--no-ui-auth`, or the proxy is bypassed | `grep -c basic_auth caddy/Caddyfile` should be 1; then `./install.sh` |
+| Login dialog loops / 401 after typing the password | password in `.env` no longer matches the hash in `caddy/Caddyfile` | `./install.sh` (re-renders the hash from `.env`) |
+| Login works, then chat requests 401 | the UI's Settings key field is set, and its `Bearer` replaces the browser's `Basic` | clear that field; the proxy injects the key server-side |
+| `caddy: config is not valid` on install | the Caddyfile did not render | the installer prints Caddy's own error; check `caddy/Caddyfile.in` was not edited |
 | **UI loads but lists no model** | the UI proxy reaches the gateway without a credential, gets `401`, and marks itself offline | fixed in the image by `scripts/patch-ui-key.py`; if you are on an older image: `./install.sh --rebuild` |
 | Completion returns empty `content` | reasoning model spent the token budget on `reasoning_content` | raise `max_tokens`, or disable thinking |
 | UI works locally, breaks via tunnel | UI served over HTTPS but pointed at `http://127.0.0.1:8000` | leave the UI's base URL at same-origin; tunnel port **8790** only |
