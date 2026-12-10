@@ -17,7 +17,7 @@
 #
 set -Eeuo pipefail
 
-readonly SCRIPT_VERSION="1.4.3"
+readonly SCRIPT_VERSION="1.4.4"
 # Default model: Ternary-Bonsai-2-9B Q2_0.
 #   model 2.56 GB + image 0.89 + CT OS ~2 + build cache ~1.5 = ~7 GB, so 8 GB
 #   of free disk is enough and 14 GB leaves real room.
@@ -27,7 +27,7 @@ readonly SCRIPT_VERSION="1.4.3"
 readonly DEFAULT_CATALOG_ID="bonsai-9b"         # colibri catalog id
 readonly DEFAULT_MODEL_LABEL="ternary-bonsai-2-9b"
 readonly DEFAULT_MIN_DISK_GB=8
-readonly MIN_RAM_GB=8
+readonly MIN_RAM_GB=6
 readonly REPO_URL="https://github.com/JustVugg/colibri.git"
 readonly IMAGE="colibri-qwen3-coder:local"
 
