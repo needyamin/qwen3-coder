@@ -86,7 +86,16 @@ those. If the listen port followed `API_PORT`, then `--api-port 8080` would make
 the server listen on 8080 while Docker forwarded to 8000 — connection refused,
 with no obvious cause.
 
-**5. Two more, subtler.** The image builds with `ARCH=x86-64-v3`, never
+**5. One engine binary per model family, and `COLI_ENGINE` must stay unset.**
+colibri ships a separate C binary per family (`colibri` for GLM, `qwen36`,
+`qwen38`, `inkling`, `olmoe`, …). In `c/coli`, `engine_for()` returns the GLM
+binary for *every* family when `COLI_ENGINE` is set. Pinning it — which upstream's
+GLM-only slim image does deliberately — makes a Ternary-Bonsai checkpoint run on
+the GLM engine and die on `this engine requires n_group=1 (GLM-5.2)`, which reads
+like a corrupt model rather than a wrong binary. This image builds five engines
+and leaves `COLI_ENGINE` unset so resolution is per-model.
+
+**6. Two more, subtler.** The image builds with `ARCH=x86-64-v3`, never
 `-march=native` — a native build bakes in the builder's ISA and SIGILLs on a
 different CPU. And the container runs as uid 1000, so `install.sh` hands it
 ownership of `models/` and `state/`; Docker creates *named volumes* as root,

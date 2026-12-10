@@ -109,6 +109,12 @@ fi
 echo "[colibri] cors : ${CORS_ORIGIN:-<unset>}"
 echo "[colibri] host-guard: ${ALLOWED_HOST:-* (disabled)}"
 
+# COLI_MODE and COLI_RAM are this script's own variables - their values are
+# already in the flag list above. Leaving them exported makes the engine print
+# '[env] unknown variable COLI_MODE -- did you mean COLI_MODEL?', which reads
+# like a misconfiguration when it is only noise.
+unset COLI_MODE COLI_RAM
+
 # Never log "${args[@]}": it would put the bearer token in `docker logs`,
 # which is persisted, and in `docker exec ps`. That is a real credential leak.
 exec "${COLI[@]}" "${args[@]}"

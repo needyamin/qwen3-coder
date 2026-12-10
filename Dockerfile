@@ -28,10 +28,16 @@ RUN apt-get update \
 WORKDIR /src
 COPY vendor/colibri/c/ ./c/
 
-# Compile once here. If this fails, the image build stops with a readable
+# Engine binaries to build. colibri = the GLM engine; qwen36 also serves
+# Ternary-Bonsai and Qwen3-Coder; qwen38 and inkling cover the other models in
+# the README table. Building all 13 families would triple image size for models
+# that cannot fit a 14 GB disk anyway.
+ARG ENGINES="colibri qwen36 qwen38 inkling olmoe"
+
+# Compile here first. If this fails, the image build stops with a readable
 # error instead of producing a container that dies on first request.
-RUN make -C c colibri ARCH="${ARCH}" \
- && test -x c/colibri
+RUN make -C c ${ENGINES} ARCH="${ARCH}" \
+ && for e in ${ENGINES}; do test -x "c/${e}" || { echo "missing engine: $e"; exit 1; }; done
 
 # ---------------------------------------------------------------- stage 2
 FROM debian:${DEBIAN_RELEASE} AS runtime
@@ -57,7 +63,15 @@ WORKDIR /app
 # The prebuilt binary is copied afterwards so it always wins over any stale
 # artefact in the source tree.
 COPY vendor/colibri/ /app/
+# One binary per engine family. `coli` resolves them by artifact name next to
+# itself: engine_for() looks for /app/c/<family.engine_artifact>. qwen36 is what
+# Ternary-Bonsai and Qwen3-Coder need; handing them the GLM binary instead
+# fails with the misleading "this engine requires n_group=1 (GLM-5.2)".
 COPY --from=build /src/c/colibri /app/c/colibri
+COPY --from=build /src/c/qwen36  /app/c/qwen36
+COPY --from=build /src/c/qwen38  /app/c/qwen38
+COPY --from=build /src/c/inkling /app/c/inkling
+COPY --from=build /src/c/olmoe   /app/c/olmoe
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/entrypoint.sh \
@@ -67,8 +81,13 @@ RUN chmod 0755 /usr/local/bin/entrypoint.sh \
 # refuses to listen on 0.0.0.0 at all (see docs/SETTINGS.md). Kept above the
 # ENV block because a '#' comment inside a line continuation is not portable
 # across Docker builders.
+#
+# COLI_ENGINE is deliberately NOT set. In c/coli, engine_for() returns the GLM
+# binary for EVERY family when COLI_ENGINE is present, so setting it here made a
+# Ternary-Bonsai checkpoint run on the GLM engine and die on "this engine
+# requires n_group=1 (GLM-5.2)". Left unset, engine_for() resolves
+# /app/c/<family.engine_artifact> per model, which is what we want.
 ENV COLI_MODEL=/model \
-    COLI_ENGINE=/app/c/colibri \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     COLI_ALLOW_INSECURE_BIND=1
