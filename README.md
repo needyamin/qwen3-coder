@@ -45,6 +45,7 @@ Switch with one flag:
 | `Dockerfile` | Two-stage build. Portable `x86-64-v3` ISA, non-root, healthcheck. |
 | `entrypoint.sh` | Builds the CLI from env vars. Omits `--api-key`/`--cors-origin` when unset. |
 | `docker-compose.yml` | Ports, mounts, limits, restart policy, hardening. |
+| `scripts/patch-ui-key.py` | Runs in the image build: makes the UI's `/v1` proxy authenticate a browser that is not on this box (see trap 7). Fails the build loudly if upstream refactors the anchor. |
 | `.env.example` | Every knob, annotated. `install.sh` generates the real `.env`. |
 
 ## What a fresh box needs
@@ -100,6 +101,27 @@ and leaves `COLI_ENGINE` unset so resolution is per-model.
 different CPU. And the container runs as uid 1000, so `install.sh` hands it
 ownership of `models/` and `state/`; Docker creates *named volumes* as root,
 which uid 1000 cannot write, hence bind mounts.
+
+**7. The chat UI authenticates the gateway server-side, and upstream only does
+that for loopback.** `ui/server.py` proxies `/v1` to the gateway and injects the
+bearer token from `COLI_API_KEY` — but only through `_session_auth_header()`,
+which returns `None` unless the TCP peer is loopback **and** the `Host` header is
+`127.0.0.1`/`localhost` **and** the request carries the UI's own session cookie.
+A browser reaching the UI through Docker's port mapping arrives from the bridge
+gateway (172.x); through a Cloudflare tunnel it arrives from `cloudflared`;
+through a reverse proxy, from the proxy. Never loopback. The proxy then forwards
+`/v1/models` with no credentials, the gateway answers `401`, the page sets
+`online=false` and renders **"No model / engine not reachable"** — while
+`curl -H "Authorization: Bearer $API_KEY" http://host:8000/v1/models` answers
+perfectly, because that request carries the key itself. `scripts/patch-ui-key.py`
+runs during the image build and injects the key for any request that brings none
+of its own; the token stays in the container's environment and never reaches the
+browser. `install.sh`'s smoke test now probes `:8790/v1/models` **without** a
+token, which traverses the port mapping and therefore reproduces the failure.
+
+The honest consequence: whoever can open the UI can use the model, so 8790 is a
+full-access surface. Publish it through Cloudflare Access, or keep it on the LAN
+and expose only 8000 with the key.
 
 ## Options
 
@@ -212,9 +234,10 @@ The container runs as uid 1000 with `cap_drop: ALL`, `no-new-privileges` and
 | Container restarting in a loop | model unreadable by uid 1000 | `sudo chown -R 1000:1000 models state` |
 | `MODEL_SUBDIR missing` | `.env` absent or model incomplete | run `./install.sh` |
 | API up, UI dead | `web` mode needs 8790 | check `--ui-port`, or use `--serve-only` |
-| **UI loads but lists no model** | UI proxies `/v1` to the gateway and authenticates with `COLI_API_KEY`; if unset it gets 401 | the compose file sets `COLI_API_KEY` from `API_KEY` — if you edited `.env` by hand, `docker compose up -d --force-recreate` |
+| **UI loads but lists no model** | the UI proxy reaches the gateway without a credential, gets `401`, and marks itself offline | fixed in the image by `scripts/patch-ui-key.py`; if you are on an older image: `./install.sh --rebuild` |
 | Completion returns empty `content` | reasoning model spent the token budget on `reasoning_content` | raise `max_tokens`, or disable thinking |
 | UI works locally, breaks via tunnel | UI served over HTTPS but pointed at `http://127.0.0.1:8000` | leave the UI's base URL at same-origin; tunnel port **8790** only |
+| Tunnel loads the page, everything else 403 | Cloudflare passes a Host name the UI does not know | not an issue here: the container binds `0.0.0.0`, so the UI's own host guard is off; the *gateway's* guard is what `ALLOWED_HOST` controls |
 | Very slow tokens | SATA/HDD, or RAM exhausted | move model to NVMe, lower `COLI_RAM` |
 | `port is already allocated` | 8000 or 8790 taken | `--api-port` / `--ui-port` |
 | Model mount looks empty (Windows) | Git Bash passes `/c/...`, which Docker Desktop mounts as an empty dir | handled automatically via `cygpath`; or pass `--models-dir "C:/path/to/models"` |

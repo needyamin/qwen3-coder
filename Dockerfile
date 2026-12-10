@@ -73,6 +73,23 @@ COPY --from=build /src/c/qwen38  /app/c/qwen38
 COPY --from=build /src/c/inkling /app/c/inkling
 COPY --from=build /src/c/olmoe   /app/c/olmoe
 
+# Patch the chat UI's /v1 proxy so it can authenticate a browser that is not on
+# this machine.
+#
+# ui/server.py injects the gateway key only via _session_auth_header(), which
+# requires a loopback peer AND a loopback Host AND its own session cookie. Behind
+# Docker's port mapping the peer is the bridge gateway (172.x), behind a tunnel it
+# is cloudflared, behind a reverse proxy it is the proxy: never loopback. So the
+# proxy forwarded /v1/models unauthenticated, the gateway answered 401, and the
+# page rendered "No model / engine not reachable" while
+#   curl -H "Authorization: Bearer $API_KEY" http://host:8000/v1/models
+# answered fine. The patch injects the key server-side; it never reaches the
+# browser. scripts/patch-ui-key.py fails the build loudly if upstream refactors
+# the anchor, rather than shipping a UI that silently cannot authenticate.
+COPY scripts/patch-ui-key.py /tmp/patch-ui-key.py
+RUN python3 /tmp/patch-ui-key.py /app/ui/server.py \
+ && rm -f /tmp/patch-ui-key.py
+
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/entrypoint.sh \
  && chown -R colibri:colibri /app

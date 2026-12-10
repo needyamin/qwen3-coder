@@ -17,7 +17,7 @@
 #
 set -Eeuo pipefail
 
-readonly SCRIPT_VERSION="1.1.0"
+readonly SCRIPT_VERSION="1.2.0"
 # Default model chosen to fit a 14 GB disk budget:
 #   model 7.9 GB + image 0.89 + CT OS ~2 + build cache ~1.5 = ~12.3 GB
 # Leaves ~1.7 GB headroom. qwen3-coder-q3 (13.8 GB) does NOT fit 14 GB - use
@@ -400,13 +400,17 @@ fetch_sources() {
 
 # ------------------------------------------------------------------ image build
 build_image() {
-  if docker image inspect "$IMAGE" >/dev/null 2>&1 && [[ "$DO_REBUILD" -eq 0 ]]; then
-    log "Docker image"
-    info "already built (use --rebuild to force)"
-    return 0
-  fi
-  log "Building Docker image (this compiles the C engine; a few minutes)"
+  # Always invoke the build. With BuildKit this is a cache lookup when nothing
+  # changed - a couple of seconds - and it removes an entire class of bug: the
+  # old "image already exists, skip" shortcut kept a STALE image after the
+  # Dockerfile, entrypoint.sh or scripts/patch-ui-key.py changed. That is how a
+  # fix could be pulled, ./install.sh re-run, and the container still behave the
+  # old way. --rebuild additionally disables the cache (forces the C recompile).
+  log "Building Docker image (cached layers are reused; a cold build takes minutes)"
+  local cache=()
+  [[ "$DO_REBUILD" -eq 1 ]] && cache=(--no-cache)
   DOCKER_BUILDKIT=1 docker build \
+    ${cache[@]+"${cache[@]}"} \
     --build-arg "ARCH=${ARCH}" \
     --tag "$IMAGE" \
     --file Dockerfile \
@@ -586,6 +590,20 @@ compose_up() {
   log "Starting container"
   # shellcheck disable=SC2086
   $DC --env-file "$ENV_FILE" up -d --no-build
+
+  # `up -d` recreates a container whose image changed, but it decides that from
+  # the compose file and the image tag. If the tag was rebuilt underneath a
+  # running container and compose did not notice, the old container keeps
+  # serving the old code - so compare the image IDs and force it if they differ.
+  local running image_id
+  running=$(docker inspect -f '{{.Image}}' colibri-qwen3-coder 2>/dev/null || true)
+  image_id=$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || true)
+  if [[ -n "$running" && -n "$image_id" && "$running" != "$image_id" ]]; then
+    info "running container predates the current image - recreating"
+    # shellcheck disable=SC2086
+    $DC --env-file "$ENV_FILE" up -d --no-build --force-recreate
+  fi
+
   ok "container started"
 }
 
@@ -652,7 +670,33 @@ smoke_test() {
     warn "/v1/models failed: $(printf '%s' "$models" | head -c 200)"
   fi
 
-  # 2. Completion. 128 tokens, not 16: this is a reasoning model, so it emits
+  # 2. The same call THROUGH THE CHAT UI, sending no credentials - exactly what a
+  # browser does. This is not redundant with step 1: it exercises the UI's proxy
+  # hop, and because it arrives through Docker's port mapping the container sees a
+  # non-loopback peer, which is precisely what a Cloudflare tunnel or a reverse
+  # proxy looks like. This is the probe that catches a UI reporting "No model,
+  # engine not reachable" while curl against :8000 works perfectly.
+  if [[ "$COLI_MODE" == "web" ]]; then
+    local viaui="" rc=1 i
+    for i in $(seq 1 10); do
+      viaui=$(curl -fsS --max-time 5 "http://127.0.0.1:${UI_PORT}/v1/models" 2>&1) \
+        && { rc=0; break; }
+      sleep 2
+    done
+    if [[ "$rc" -eq 0 ]] && printf '%s' "$viaui" | grep -q '"id"'; then
+      ok "chat UI proxy reaches the gateway and lists a model"
+    elif [[ "$rc" -eq 0 ]]; then
+      warn "the chat UI proxy answered, but listed no model:"
+      info "$(printf '%s' "$viaui" | head -c 240)"
+      warn "The page will show 'No model / engine not reachable'."
+      warn "Rebuild so the key-injection patch lands: ./install.sh --rebuild"
+    else
+      warn "no chat UI answering on :${UI_PORT} (COLI_MODE=${COLI_MODE})"
+      info "$(printf '%s' "$viaui" | head -c 200)"
+    fi
+  fi
+
+  # 3. Completion. 128 tokens, not 16: this is a reasoning model, so it emits
   # reasoning_content first and a 16-token budget is consumed entirely by
   # thinking - "content" comes back empty and a healthy model looks broken.
   local body out
