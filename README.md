@@ -1,6 +1,6 @@
-# Qwen3-Coder-30B-A3B (Q3) on CPU — Docker, LAN API, chat UI
+# Ternary-Bonsai-2.5-27B on CPU — Docker, LAN API, chat UI
 
-Deploys [colibri](https://github.com/JustVugg/colibri) with the `qwen3-coder-q3`
+Deploys [colibri](https://github.com/JustVugg/colibri) with the `bonsai-27b`
 catalog model on a CPU-only Ubuntu server, behind an OpenAI-compatible API that
 any machine on your network (and any browser origin) can call.
 
@@ -9,8 +9,33 @@ any machine on your network (and any browser origin) can call.
 ```
 
 That is the whole install. It checks the machine, clones the engine, builds the
-image, downloads ~14 GB, writes `.env`, starts the container, waits for the model
+image, downloads ~8 GB, writes `.env`, starts the container, waits for the model
 to load, and runs a smoke test. It prints the generated API key at the end.
+
+## Why this model and not Qwen3-Coder
+
+`qwen3-coder-q3` is **13.8 GB** and needs ~17 GB of disk once the image and OS
+are counted. On a 14 GB budget it cannot be installed — the download dies around
+86%. `bonsai-27b` is 7.9 GB and lands at ~12.3 GB total, leaving real headroom.
+
+| Model | Disk | RAM (min/run) | Fits 14 GB? | Notes |
+|---|---|---|---|---|
+| `bonsai-9b` | 2.6 GB | 4 / 6 GB | Comfortably | Fastest, weakest |
+| **`bonsai-27b`** | **7.9 GB** | **10 / 12 GB** | **Yes, ~1.7 GB spare** | **Default** |
+| `inkling2-mini-iq2` | 9 GB | 4 / 12 GB | Tight (~0.6 GB) | MoE, vision, tools |
+| `qwen38-27b-iq2` | 9 GB | 10 / 12 GB | Tight | Dense, thinking |
+| `qwen3-coder-q3` | 13.8 GB | 7 / 15 GB | **No** | Needs ~20 GB free |
+
+Switch with one flag:
+
+```bash
+./install.sh --catalog inkling2-mini-iq2 --label inkling-2-mini
+./install.sh --catalog bonsai-9b --label ternary-bonsai-2-9b
+```
+
+> The repository name still says `qwen3-coder` from the original target. The
+> bundle is model-agnostic — `--catalog` and `--label` are the only things that
+> change.
 
 ## Files
 
@@ -87,19 +112,23 @@ curl http://<server-ip>:8000/v1/chat/completions \
 
 ## Performance on a 16 GB / 6th-gen i7
 
-Honest numbers, because the model does not fully fit in RAM:
+Honest numbers for `bonsai-27b`:
 
-- The model wants **15 GB resident**; you have ~12 GB usable under Ubuntu.
-- Expect **8–13 tok/s** if the model sits on NVMe and the expert set mostly fits.
-  On SATA expect 4–6; on spinning rust, don't.
+- The model wants **12 GB resident**; you have ~12 GB usable under Ubuntu. It
+  fits, barely, and does not need to stream from disk.
+- Expect **3–4 tok/s**. This is a *dense* 27B in ternary form — every parameter
+  is read for every token, so it is bandwidth-bound and slow on 4 cores.
 - `THREADS` must be **physical** cores (4 on an i7-6700), not `nproc`.
-  Oversubscribing hyperthreads makes decode *slower*: it is memory-bandwidth-bound,
-  so the 8 logical CPUs just contend. The installer derives physical cores by
-  de-duplicating `lscpu`'s per-thread rows.
-- If it swaps, **lower** `COLI_RAM` rather than raising it — a smaller resident
-  set streams predictably, one that thrashes does not.
+  Oversubscribing hyperthreads makes decode *slower*. The installer derives
+  physical cores by de-duplicating `lscpu`'s per-thread rows.
+- If you would rather have speed than size, `--catalog bonsai-9b` gives ~10–12
+  tok/s at 2.6 GB. It is a much weaker model, but it feels responsive.
 - `MAX_QUEUE=1` is deliberate. With 4 cores, two concurrent generations are
   slower than two sequential ones.
+
+Disk budget for the default: **7.9 GB model + 0.89 image + ~2 CT OS + ~1.5 build
+cache ≈ 12.3 GB.** The installer requires 16 GB free by default; override with
+`--min-disk N` if you have measured your own headroom.
 
 ## Security
 

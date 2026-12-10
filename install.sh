@@ -17,10 +17,14 @@
 #
 set -Eeuo pipefail
 
-readonly SCRIPT_VERSION="1.0.0"
-readonly DEFAULT_CATALOG_ID="qwen3-coder-q3"   # colibri catalog id
-readonly DEFAULT_MODEL_LABEL="qwen3-coder-30b-a3b"
-readonly MIN_DISK_GB=30
+readonly SCRIPT_VERSION="1.1.0"
+# Default model chosen to fit a 14 GB disk budget:
+#   model 7.9 GB + image 0.89 + CT OS ~2 + build cache ~1.5 = ~12.3 GB
+# Leaves ~1.7 GB headroom. qwen3-coder-q3 (13.8 GB) does NOT fit 14 GB - use
+# --catalog qwen3-coder-q3 on a host with ~20 GB free instead.
+readonly DEFAULT_CATALOG_ID="bonsai-27b"        # colibri catalog id
+readonly DEFAULT_MODEL_LABEL="ternary-bonsai-2.5-27b"
+readonly DEFAULT_MIN_DISK_GB=16
 readonly MIN_RAM_GB=12
 readonly REPO_URL="https://github.com/JustVugg/colibri.git"
 readonly IMAGE="colibri-qwen3-coder:local"
@@ -50,6 +54,7 @@ trap 'on_err $LINENO' ERR
 # ------------------------------------------------------------------- arguments
 CATALOG_ID="$DEFAULT_CATALOG_ID"
 MODEL_LABEL="$DEFAULT_MODEL_LABEL"
+MIN_DISK_GB="$DEFAULT_MIN_DISK_GB"
 API_PORT=8000
 UI_PORT=8790
 THREADS=""
@@ -76,9 +81,10 @@ usage() {
 Usage: ./install.sh [options]
 
 Model
-  --catalog ID       colibri catalog id to download (default: qwen3-coder-q3)
-  --label NAME       model id reported by the API (default: qwen3-coder-30b-a3b)
+  --catalog ID       colibri catalog id to download (default: bonsai-27b)
+  --label NAME       model id reported by the API
   --models-dir DIR   where the model is stored (default: ./models)
+  --min-disk N       required free GB on the model's filesystem (default: 16)
   --skip-download    assume the model is already in --models-dir
 
 Network
@@ -109,6 +115,7 @@ while [[ $# -gt 0 ]]; do
     --catalog)        CATALOG_ID="${2:?}"; shift 2 ;;
     --label)          MODEL_LABEL="${2:?}"; shift 2 ;;
     --models-dir)     MODELS_DIR="${2:?}"; shift 2 ;;
+    --min-disk)       MIN_DISK_GB="${2:?}"; shift 2 ;;
     --api-port)       API_PORT="${2:?}"; shift 2 ;;
     --ui-port)        UI_PORT="${2:?}"; shift 2 ;;
     --serve-only)     COLI_MODE="serve"; shift ;;
@@ -201,14 +208,25 @@ to_host_path() {
 }
 
 machine_report() {
-  local ram disk cores
-  ram=$(mem_total_gb); disk=$(free_disk_gb "$SCRIPT_DIR"); cores=$(physical_cores)
+  local ram disk cores disk_target
+  ram=$(mem_total_gb); cores=$(physical_cores)
+
+  # Measure the filesystem that will actually hold the MODEL, not the one the
+  # repo happens to live on. With --models-dir on a separate pool or a Proxmox
+  # bind mount, checking the repo's filesystem rejects a perfectly valid setup.
+  disk_target="$MODELS_DIR"
+  while [[ ! -d "$disk_target" && "$disk_target" != "/" ]]; do
+    disk_target="$(dirname -- "$disk_target")"
+  done
+  [[ -d "$disk_target" ]] || disk_target="$SCRIPT_DIR"
+  disk=$(free_disk_gb "$disk_target")
 
   log "Machine report"
   info "CPU        : $(awk -F': ' '/model name/{print $2; exit}' /proc/cpuinfo 2>/dev/null || echo unknown)"
   info "Cores      : ${cores} physical / $(nproc) logical"
   info "RAM        : ${ram} GB"
-  info "Free disk  : ${disk} GB at ${SCRIPT_DIR}"
+  info "Free disk  : ${disk} GB at ${disk_target}"
+  info "Model      : ${CATALOG_ID} (needs ~${MIN_DISK_GB} GB free there)"
   info "Docker     : $(docker --version 2>/dev/null | cut -d, -f1)"
   info "Compose    : $(${DC:-docker compose} version 2>/dev/null | head -n1)"
   printf '\n'
@@ -228,7 +246,7 @@ machine_report() {
   [[ "$ram"  -ge "$MIN_RAM_GB"  ]] && ok "RAM ${ram} GB >= ${MIN_RAM_GB} GB" \
                                    || warn "RAM ${ram} GB is below the ${MIN_RAM_GB} GB recommendation"
   [[ "$disk" -ge "$MIN_DISK_GB" ]] && ok "Disk ${disk} GB >= ${MIN_DISK_GB} GB" \
-                                   || die  "Need ${MIN_DISK_GB} GB free, found ${disk} GB"
+                                   || die  "Need ${MIN_DISK_GB} GB free at ${disk_target}, found ${disk}. Free space, use --models-dir on a bigger filesystem, or pick a smaller --catalog."
 }
 
 preflight() {
