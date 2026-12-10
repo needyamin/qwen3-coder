@@ -613,19 +613,41 @@ smoke_test() {
     return 0
   fi
 
-  local body
-  body='{"model":"'"${MODEL_LABEL}"'","messages":[{"role":"user","content":"Reply with exactly: ready"}],"max_tokens":16,"stream":false}'
-
   # ${auth[@]+...} rather than ${auth[@]}: expanding an empty array under
   # `set -u` is an "unbound variable" error on bash < 4.4.
   local auth=()
   [[ -n "$API_KEY" ]] && auth=(-H "Authorization: Bearer ${API_KEY}")
+  local base="http://127.0.0.1:${API_PORT}"
 
-  local out
-  if out=$(curl -fsS --max-time 180 "http://127.0.0.1:${API_PORT}/v1/chat/completions" \
+  # 1. /v1/models - this is what the chat UI reads to populate its model picker.
+  # An empty list means the UI shows no model even though the API answers, so
+  # check it explicitly rather than assuming a 200 means "working".
+  local models
+  if models=$(curl -fsS --max-time 15 ${auth[@]+"${auth[@]}"} "$base/v1/models" 2>&1); then
+    if printf '%s' "$models" | grep -q '"id"'; then
+      ok "GET /v1/models lists a model"
+    else
+      warn "GET /v1/models returned no model - the chat UI will show none."
+      info "$(printf '%s' "$models" | head -c 240)"
+    fi
+  else
+    warn "/v1/models failed: $(printf '%s' "$models" | head -c 200)"
+  fi
+
+  # 2. Completion. 128 tokens, not 16: this is a reasoning model, so it emits
+  # reasoning_content first and a 16-token budget is consumed entirely by
+  # thinking - "content" comes back empty and a healthy model looks broken.
+  local body out
+  body='{"model":"'"${MODEL_LABEL}"'","messages":[{"role":"user","content":"Reply with exactly: ready"}],"max_tokens":128,"stream":false}'
+  if out=$(curl -fsS --max-time 300 "$base/v1/chat/completions" \
         -H 'Content-Type: application/json' ${auth[@]+"${auth[@]}"} -d "$body" 2>&1); then
-    ok "chat completion returned"
-    info "$(printf '%s' "$out" | head -c 300)"
+    if printf '%s' "$out" | grep -qE '"(content|reasoning_content)":"[^"]+"'; then
+      ok "model generated tokens"
+      info "$(printf '%s' "$out" | head -c 300)"
+    else
+      warn "completion returned HTTP 200 but no text at all:"
+      info "$(printf '%s' "$out" | head -c 300)"
+    fi
   else
     warn "completion call failed (the API is up, generation may just be slow):"
     printf '    %s\n' "$out" >&2

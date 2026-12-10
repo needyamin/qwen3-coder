@@ -212,6 +212,9 @@ The container runs as uid 1000 with `cap_drop: ALL`, `no-new-privileges` and
 | Container restarting in a loop | model unreadable by uid 1000 | `sudo chown -R 1000:1000 models state` |
 | `MODEL_SUBDIR missing` | `.env` absent or model incomplete | run `./install.sh` |
 | API up, UI dead | `web` mode needs 8790 | check `--ui-port`, or use `--serve-only` |
+| **UI loads but lists no model** | UI proxies `/v1` to the gateway and authenticates with `COLI_API_KEY`; if unset it gets 401 | the compose file sets `COLI_API_KEY` from `API_KEY` — if you edited `.env` by hand, `docker compose up -d --force-recreate` |
+| Completion returns empty `content` | reasoning model spent the token budget on `reasoning_content` | raise `max_tokens`, or disable thinking |
+| UI works locally, breaks via tunnel | UI served over HTTPS but pointed at `http://127.0.0.1:8000` | leave the UI's base URL at same-origin; tunnel port **8790** only |
 | Very slow tokens | SATA/HDD, or RAM exhausted | move model to NVMe, lower `COLI_RAM` |
 | `port is already allocated` | 8000 or 8790 taken | `--api-port` / `--ui-port` |
 | Model mount looks empty (Windows) | Git Bash passes `/c/...`, which Docker Desktop mounts as an empty dir | handled automatically via `cygpath`; or pass `--models-dir "C:/path/to/models"` |

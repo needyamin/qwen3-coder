@@ -48,6 +48,12 @@ services:
       CORS_ORIGIN: ${CORS_ORIGIN:-*}
       # Empty = open. Set API_KEY in .env to require a bearer token.
       API_KEY: ${API_KEY:-}
+      # The chat UI (ui/server.py) reads COLI_API_KEY from the environment and
+      # injects it server-side when proxying /v1 to the gateway, so the token
+      # never reaches the browser. Without this it proxies unauthenticated,
+      # the gateway answers 401, and the UI lists no model while the API itself
+      # works fine. The --api-key flag alone does NOT cover this path.
+      COLI_API_KEY: ${API_KEY:-}
       # Empty = '*' (disables the DNS-rebinding guard). Set to your hostname
       # or LAN IP to tighten it, e.g. ALLOWED_HOST=192.168.1.50.
       ALLOWED_HOST: ${ALLOWED_HOST:-}
