@@ -47,6 +47,24 @@ Switch with one flag:
 | `docker-compose.yml` | Ports, mounts, limits, restart policy, hardening. |
 | `.env.example` | Every knob, annotated. `install.sh` generates the real `.env`. |
 
+## What a fresh box needs
+
+Only one thing: **root**, if Docker isn't already there.
+
+The installer provisions Docker itself — it adds Docker's official apt
+repository with its signed key and installs `docker-ce`, the CLI, containerd,
+buildx, the compose plugin and `git`. It uses `download.docker.com` rather than
+`get.docker.com`, which Docker explicitly does not recommend for servers.
+
+That is the **only** step that modifies the host. Everything else — the engine
+build, the model download, the runtime — happens in Docker. `python3`, `gcc`,
+`curl` and `openssl` are *not* required on the host.
+
+```bash
+sudo ./install.sh                       # installs Docker if missing
+./install.sh --no-install-docker        # fail instead, if you manage Docker yourself
+```
+
 ## Why the script looks the way it does
 
 Five things will bite you if you hand-roll this, and each is handled:
@@ -78,6 +96,7 @@ which uid 1000 cannot write, hence bind mounts.
 
 ```
 ./install.sh --check                  # machine report, creates nothing
+./install.sh --no-install-docker      # never touch the host's packages
 ./install.sh --no-auth                # open API, no bearer token
 ./install.sh --api-key 'my-token'     # choose your own key
 ./install.sh --serve-only             # no chat UI, API only

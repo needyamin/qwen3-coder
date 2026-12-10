@@ -70,7 +70,7 @@ MAX_QUEUE=1             # a second request queues rather than fighting for cores
 QUEUE_TIMEOUT=120
 
 MODEL_SUBDIR=""
-INSTALL_DOCKER=0
+INSTALL_DOCKER=1        # one-shot by default; --no-install-docker opts out
 DO_CHECK=0
 DO_REBUILD=0
 DO_UPDATE=0
@@ -104,7 +104,7 @@ Performance
 
 Lifecycle
   --check            print a machine report and exit
-  --install-docker   install Docker Engine + compose plugin via apt (root)
+  --no-install-docker do not install Docker; fail if it is missing
   --rebuild          force a Docker image rebuild
   --update           git pull the engine sources, then rebuild
   --down             stop and remove the container, keep model and image
@@ -133,6 +133,7 @@ while [[ $# -gt 0 ]]; do
     --update)         DO_UPDATE=1; DO_REBUILD=1; shift ;;
     --skip-download)  DO_DOWNLOAD=0; shift ;;
     --install-docker) INSTALL_DOCKER=1; shift ;;
+    --no-install-docker) INSTALL_DOCKER=0; shift ;;
     --down)           DO_DOWN=1; shift ;;
     -h|--help)        usage; exit 0 ;;
     *)                die "unknown option: $1 (try --help)" ;;
@@ -155,8 +156,9 @@ DC=""
 # is a convenience script Docker explicitly does not recommend for servers.
 # Distro-agnostic across Ubuntu and Debian; both are supported by that repo.
 install_docker() {
-  log "Installing Docker Engine"
-  [[ "$(id -u)" -eq 0 ]] || die "--install-docker must run as root (sudo ./install.sh --install-docker)"
+  log "Installing Docker Engine (this is the only step that touches the host)"
+  [[ "$(id -u)" -eq 0 ]] \
+    || die "installing Docker needs root. Re-run as: sudo ./install.sh   (or pass --no-install-docker if it is already installed)"
   command -v apt-get >/dev/null 2>&1 \
     || die "this host has no apt. Install Docker manually: https://docs.docker.com/engine/install/"
 
@@ -176,7 +178,9 @@ install_docker() {
   info "repo: download.docker.com/linux/${id} ${codename} ${arch}"
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq ca-certificates curl gnupg >/dev/null
+  # git is here too: the host copy is faster than the container fallback in
+  # fetch_sources, and --update needs it to pull the engine later.
+  apt-get install -y -qq ca-certificates curl gnupg git >/dev/null
 
   install -m 0755 -d /etc/apt/keyrings
   if [[ ! -s /etc/apt/keyrings/docker.asc ]]; then
@@ -202,10 +206,15 @@ install_docker() {
 
 detect_docker() {
   if ! command -v docker >/dev/null 2>&1; then
+    # --check promises to change nothing, so it must never trigger an apt
+    # install. Report what a real run would do instead.
+    if [[ "$DO_CHECK" -eq 1 ]]; then
+      die "docker is not installed. A normal run would install it automatically; --check makes no changes."
+    fi
     if [[ "$INSTALL_DOCKER" -eq 1 ]]; then
       install_docker
     else
-      die "docker is not installed. Re-run with --install-docker, or install it yourself: https://docs.docker.com/engine/install/"
+      die "docker is not installed and --no-install-docker was given. Install it: https://docs.docker.com/engine/install/"
     fi
   fi
 
