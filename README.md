@@ -266,8 +266,18 @@ browser ──▶ :8790 (Caddy, basic auth) ──▶ colibri:8790 (UI) ──�
 
 `install.sh` reuses the password from `.env` on re-run, so re-installing never
 locks you out. To rotate it, edit `UI_PASSWORD` in `.env` and re-run: the bcrypt
-hash in `caddy/Caddyfile` is regenerated from it. Only the hash is written to
-that file — the password itself lives in `.env` (mode 600) and in your head.
+hash in `caddy/Caddyfile` is regenerated from it, and the proxy is restarted so
+it actually loads it. Only the hash is written to that file — the password
+itself lives in `.env` (mode 600) and in your head.
+
+> **Why the restart is explicit.** Caddy reads its configuration once, at start,
+> and `admin off` means nothing tells it to reload. Compose does not recreate a
+> container because a bind-mounted file changed either — so a rotated password
+> would sit in `caddy/Caddyfile` while the running proxy kept the old hash, and
+> every login would 401 with the password the installer just printed. The
+> installer restarts the proxy after rendering, and mounts the `caddy/`
+> **directory** rather than the single file, because a single-file bind mount
+> pins the inode Docker resolved at start and `mv` creates a new one.
 
 **Two things worth knowing:**
 
@@ -352,7 +362,7 @@ The container runs as uid 1000 with `cap_drop: ALL`, `no-new-privileges` and
 | API up, UI dead | `web` mode needs 8790 | check `--ui-port`, or use `--serve-only` |
 | **UI unreachable, nothing on 8790** | the login proxy did not start | `docker compose --profile ui ps`; the engine no longer publishes 8790 itself |
 | **UI answers with no login prompt** | `--no-ui-auth`, or the proxy is bypassed | `grep -c basic_auth caddy/Caddyfile` should be 1; then `./install.sh` |
-| Login dialog loops / 401 after typing the password | password in `.env` no longer matches the hash in `caddy/Caddyfile` | `./install.sh` (re-renders the hash from `.env`) |
+| Login dialog loops / 401 after typing the password | the proxy is running a hash that does not match `.env` — Caddy reads its config once at start, and compose does not recreate a container because a bind-mounted file changed | `docker restart colibri-ui-auth`, then `./install.sh` to confirm. Fixed for new installs in 1.4.1. |
 | Login works, then chat requests 401 | the UI's Settings key field is set, and its `Bearer` replaces the browser's `Basic` | clear that field; the proxy injects the key server-side |
 | `caddy: config is not valid` on install | the Caddyfile did not render | the installer prints Caddy's own error; check `caddy/Caddyfile.in` was not edited |
 | **UI loads but lists no model** | the UI proxy reaches the gateway without a credential, gets `401`, and marks itself offline | fixed in the image by `scripts/patch-ui-key.py`; if you are on an older image: `./install.sh --rebuild` |

@@ -55,3 +55,5 @@ resolve_ui_auth
 echo "UI_PASSWORD=[${UI_PASSWORD}] mode=${UI_AUTH_MODE}"
 
 rm -f .env caddy/Caddyfile
+
+rm -f .env caddy/Caddyfile

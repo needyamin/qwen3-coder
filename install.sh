@@ -17,7 +17,7 @@
 #
 set -Eeuo pipefail
 
-readonly SCRIPT_VERSION="1.4.0"
+readonly SCRIPT_VERSION="1.4.1"
 # Default model: Ternary-Bonsai-2-9B Q2_0.
 #   model 2.56 GB + image 0.89 + CT OS ~2 + build cache ~1.5 = ~7 GB, so 8 GB
 #   of free disk is enough and 14 GB leaves real room.
@@ -874,24 +874,43 @@ render_caddyfile() {
 
   # awk, not sed: the hash contains '/' and '$', both of which sed would treat
   # as syntax. ENVIRON carries the block without shell re-expansion.
+  local new="$CADDY_DIR/Caddyfile.new"
   UI_AUTH_BLOCK="$block" awk '
     $0 == "@UI_AUTH_BLOCK@" { print ENVIRON["UI_AUTH_BLOCK"]; next }
     { print }
-  ' "$template" > "$CADDY_DIR/Caddyfile.tmp" \
+  ' "$template" > "$new" \
     || die "could not render ${CADDY_DIR}/Caddyfile"
-  mv "$CADDY_DIR/Caddyfile.tmp" "$CADDY_DIR/Caddyfile"
 
-  # Format, then validate. `caddy fmt` is not cosmetic here: it normalises the
-  # indentation the awk step produced, and Caddy warns on every start otherwise.
-  # Validate is what makes a typo fail now instead of as a container that
-  # restarts forever with the port published and nothing behind it - which looks
-  # exactly like "the UI is broken".
+  # Format, then validate, on the candidate - not on the live file, so a bad
+  # render cannot break a working deployment. `caddy fmt` is not cosmetic: it
+  # normalises the indentation the awk step produced, and Caddy warns on every
+  # start otherwise. Validate is what makes a typo fail now instead of as a
+  # container that restarts forever with the port published and nothing behind
+  # it - which looks exactly like "the UI is broken".
   local out
   if ! out=$(dk run --rm -v "$(to_host_path "$CADDY_DIR"):/etc/caddy" caddy:2-alpine \
-        sh -c 'caddy fmt --overwrite /etc/caddy/Caddyfile >/dev/null 2>&1 || exit 1
-               caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile' 2>&1); then
+        sh -c 'caddy fmt --overwrite /etc/caddy/Caddyfile.new >/dev/null 2>&1 || exit 1
+               caddy validate --config /etc/caddy/Caddyfile.new --adapter caddyfile' 2>&1); then
     printf '%s\n' "$out" >&2
-    die "refusing to start a UI proxy with a config Caddy rejects"
+    rm -f "$new"
+    die "refusing to install a UI proxy config Caddy rejects"
+  fi
+
+  # Install it, then make the running proxy read it.
+  #
+  # There is no "did it actually change?" shortcut worth having: bcrypt salts
+  # every hash, so rendering the same password twice produces a different line
+  # and the file always differs. The restart is unconditional for that reason -
+  # and it has to happen, because Caddy reads its configuration ONCE at start
+  # (`admin off`, so nothing reloads it) and compose does not recreate a
+  # container because a bind-mounted file changed. Without this, a new password
+  # would sit in caddy/Caddyfile while the proxy kept the old hash: the
+  # installer prints the new one, .env holds it, and the login rejects it.
+  mv "$new" "$CADDY_DIR/Caddyfile"
+  if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'colibri-ui-auth'; then
+    info "restarting the login proxy so it loads the new config"
+    docker restart colibri-ui-auth >/dev/null 2>&1 \
+      || warn "could not restart colibri-ui-auth - run: docker restart colibri-ui-auth"
   fi
 
   if [[ -n "$UI_PASSWORD" ]]; then
@@ -937,10 +956,6 @@ write_env() {
     printf 'API_KEY=%s\n'        "$(env_quote "$API_KEY")"
     printf 'UI_USER=%s\n'        "$(env_quote "$UI_USER")"
     printf 'UI_PASSWORD=%s\n'    "$(env_quote "$UI_PASSWORD")"
-    # Absolute so compose finds the rendered Caddyfile no matter where `up` is
-    # run from. install.sh cd's to SCRIPT_DIR, but a hand-run `docker compose`
-    # may not.
-    printf 'CADDYFILE=%s\n'      "$(env_quote "$(to_host_path "$CADDY_DIR")/Caddyfile")"
     printf 'COLI_ARCH=%s\n'      "$(env_quote "$ARCH")"
   } >"$tmp"
   chmod 600 "$tmp"          # holds the API key and the UI password
@@ -1058,8 +1073,25 @@ smoke_test() {
       warn "The page will show 'No model / engine not reachable'."
       warn "Rebuild so the key-injection patch lands: ./install.sh --rebuild"
     else
-      warn "no chat UI answering on :${UI_PORT} (COLI_MODE=${COLI_MODE})"
-      info "$(printf '%s' "$viaui" | head -c 200)"
+      # Distinguish "nothing is listening" from "the login rejected me". They
+      # look identical to curl -f, and they are completely different bugs: the
+      # second one means the password in .env and the hash Caddy loaded disagree,
+      # which happens when the proxy was not restarted after the config changed.
+      local code
+      code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
+               ${authui[@]+"${authui[@]}"} "http://127.0.0.1:${UI_PORT}/v1/models" \
+               2>/dev/null || echo 000)
+      case "$code" in
+        401) warn "the login proxy rejected '${UI_USER}' with the password from .env."
+             warn "The proxy is running a hash that does not match. Fix:"
+             warn "  docker restart colibri-ui-auth"
+             warn "then re-run this check. If it still fails, rotate:"
+             warn "  ./install.sh --ui-password 'new-secret'" ;;
+        000) warn "no chat UI answering on :${UI_PORT} (COLI_MODE=${COLI_MODE})"
+             info "$(printf '%s' "$viaui" | head -c 200)" ;;
+        *)   warn "the chat UI answered HTTP ${code} (expected 200 with a model):"
+             info "$(printf '%s' "$viaui" | head -c 200)" ;;
+      esac
     fi
 
     # 2b: the door must be SHUT. A UI that answers 200 to an anonymous request

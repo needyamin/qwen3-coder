@@ -119,9 +119,14 @@ services:
       - "0.0.0.0:${UI_PORT:-8790}:8080"
 
     volumes:
-      # Rendered by install.sh from caddy/Caddyfile.in: it carries the bcrypt
-      # hash, which cannot travel through .env intact ('$' is compose syntax).
-      - "${CADDYFILE:-./caddy/Caddyfile}:/etc/caddy/Caddyfile:ro"
+      # The whole directory, not the single file. A single-file bind mount pins
+      # the inode Docker resolved at container start: install.sh writes the new
+      # config with mv (a NEW inode), and the running container would keep
+      # reading the deleted old one - a new password would look wrong while the
+      # file on the host was already correct. Mounting the directory removes
+      # that trap. install.sh also restarts the proxy when the config changes,
+      # because Caddy reads it once at start (admin is off, nothing reloads it).
+      - "./caddy:/etc/caddy:ro"
 
     # No /data or /config volume: admin is off and auto_https is off, so this
     # process writes nothing. Mounting them would only reintroduce the
